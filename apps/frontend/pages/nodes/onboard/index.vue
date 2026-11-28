@@ -143,12 +143,12 @@
               <div v-if="infra.deployment === 'custom'" class="form-grid">
                 <div class="field">
                   <label class="field-label">管理面监听</label>
-                  <input v-model="infra.adminListen" class="input mono" placeholder="10.0.0.21:8081" />
+                  <input v-model="infra.adminListen" class="input mono" placeholder="10.0.0.21:8082" />
                   <span class="field-hint">Edge 以 SocketAddr 解析，必须是 IP:端口，不能写主机名。</span>
                 </div>
                 <div class="field">
                   <label class="field-label">AGENT_URL</label>
-                  <input v-model="infra.agentUrl" class="input mono" placeholder="http://10.0.0.21:8081" />
+                  <input v-model="infra.agentUrl" class="input mono" placeholder="http://10.0.0.21:8082" />
                   <span class="field-hint">必须指向上面的管理面端口，且控制面能访问。</span>
                 </div>
               </div>
@@ -510,6 +510,7 @@
                       <td>
                         <span class="mono plan-key">{{ item.key }}</span>
                         <span v-if="item.overridden" class="tag-manual">手工</span>
+                        <span v-else-if="item.documentedOnly" class="tag-manual tag-default">文档默认</span>
                       </td>
                       <td
                         class="mono plan-value plan-value-cell"
@@ -780,12 +781,14 @@
 <script setup lang="ts">
 import {
   CACHE_BACKEND_LABEL,
+  DEFAULT_ADMIN_PORT,
   DEPLOYMENT_DESC,
   DEPLOYMENT_LABEL,
   EDGE_PROFILE_DEFAULTS,
   NODE_ROLE_DESC,
   NODE_ROLE_LABEL,
   SIZING_GROUP_LABEL,
+  SIZING_GROUP_ORDER,
   formatItemInput,
   generateSecret,
   hostForUrl,
@@ -1013,7 +1016,7 @@ const effectiveAgentUrl = computed(() => {
   return infra.value.agentUrl.trim()
 })
 
-const effectiveAdminHostPort = computed(() => infra.value.adminListen || '127.0.0.1:8081')
+const effectiveAdminHostPort = computed(() => infra.value.adminListen || `127.0.0.1:${DEFAULT_ADMIN_PORT}`)
 
 /** Console origin is only a fallback; the API returns the authoritative value. */
 const fallbackControlUrl = computed(() => {
@@ -1062,7 +1065,7 @@ const identityWarnings = computed(() => {
   const agent = parseHttpUrl(effectiveAgentUrl.value)
 
   if (infra.value.deployment === 'remote') {
-    warnings.push('跨机部署：请在节点防火墙/安全组中只放行控制面来源访问管理面端口（默认 8081），不要对公网开放。')
+    warnings.push(`跨机部署：请在节点防火墙/安全组中只放行控制面来源访问管理面端口（默认 ${DEFAULT_ADMIN_PORT}），不要对公网开放。`)
     if (!form.value.public_ip.trim()) {
       warnings.push('跨机部署需要填写公网 IP，用于生成控制面可达的 AGENT_URL。')
     }
@@ -1172,16 +1175,20 @@ const plan = computed(() =>
 const hardwareSummary = computed(() => summarizeHardware(hw.value))
 
 const planGroups = computed(() => {
-  const groups: { key: SizingGroup; label: string; items: EdgeSizingItem[] }[] = []
+  // Order by the documented section order, not by first appearance: the plan
+  // appends documented-only knobs after the derived ones, so insertion order
+  // would put section 1 last.
+  const groups: { key: SizingGroup; label: string; items: EdgeSizingItem[] }[] =
+    SIZING_GROUP_ORDER.map((key) => ({
+      key,
+      label: SIZING_GROUP_LABEL[key],
+      items: [],
+    }))
   for (const item of plan.value.items) {
-    let group = groups.find((entry) => entry.key === item.group)
-    if (!group) {
-      group = { key: item.group, label: SIZING_GROUP_LABEL[item.group], items: [] }
-      groups.push(group)
-    }
-    group.items.push(item)
+    const group = groups.find((entry) => entry.key === item.group)
+    if (group) group.items.push(item)
   }
-  return groups
+  return groups.filter((group) => group.items.length > 0)
 })
 
 const hasOverrides = computed(() => {
@@ -1265,7 +1272,7 @@ const oneClickInstallScript = computed(() => {
 
 const healthUrl = computed(() => {
   const admin = splitListen(infra.value.adminListen)
-  if (!admin) return 'http://127.0.0.1:8081/__lagran/health'
+  if (!admin) return `http://127.0.0.1:${DEFAULT_ADMIN_PORT}/__lagran/health`
   const host = admin.host === '0.0.0.0' || admin.host === '::' ? '127.0.0.1' : admin.host
   return `http://${hostForUrl(host)}:${admin.port}/__lagran/health`
 })
@@ -1379,12 +1386,12 @@ function validateStep(index: number): string {
 
     const admin = infra.value.adminListen.trim()
     if (!isValidSocketAddr(admin)) {
-      return '管理面监听必须是 IP:端口（Edge 用 SocketAddr 解析，不能写主机名），例如 0.0.0.0:8081'
+      return `管理面监听必须是 IP:端口（Edge 用 SocketAddr 解析，不能写主机名），例如 0.0.0.0:${DEFAULT_ADMIN_PORT}`
     }
     const adminParts = splitListen(admin)
     if (!adminParts) return '管理面监听格式无效'
     if (adminParts.port === '80' || adminParts.port === '443') {
-      return '管理面不能使用 80/443，请换一个管理端口（例如 8081）'
+      return `管理面不能使用 80/443，请换一个管理端口（例如 ${DEFAULT_ADMIN_PORT}）`
     }
     const httpPort = splitListen(infra.value.httpListen)?.port
     if (httpPort && httpPort === adminParts.port) {
@@ -2383,6 +2390,13 @@ const footHint = computed(() => {
   color: var(--warning);
   font-size: 10px;
   vertical-align: middle;
+}
+
+/* Documented default the wizard does not derive: neutral, not a warning. */
+.tag-default {
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--text-3);
 }
 
 /* --------------------------------------------------------- generated output */

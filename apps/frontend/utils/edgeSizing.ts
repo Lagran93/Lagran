@@ -20,6 +20,8 @@
  * Nothing here talks to the network: the page only renders the result.
  */
 
+import { EDGE_ENV_DEFAULTS } from './edgeEnvDefaults'
+
 export type EdgeDiskType = 'hdd' | 'sata-ssd' | 'nvme'
 export type EdgeWorkload = 'web' | 'video' | 'mixed'
 /** Ordinary edge, or a dedicated Origin Shield aggregation node. */
@@ -77,16 +79,82 @@ export interface EdgeSizingOverrides {
   redisConfigured?: boolean
 }
 
-export type SizingGroup = 'runtime' | 'memory-cache' | 'large-cache' | 'origin' | 'logging'
+/**
+ * Sections mirror `edge.env.example` one-for-one.
+ *
+ * The wizard used to group by its own concerns ("进程与连接", "内存与普通缓存"),
+ * so the generated file could not be diffed against the documented example and
+ * whole families of variables (限流/CC、信任头、源站健康检查、压缩) never appeared
+ * at all. The ids below map to the numbered sections of `edge.env.example` and
+ * are rendered in the same order; `tools/gen-edge-env-defaults.mjs` keeps the
+ * documented default values in sync.
+ */
+export type SizingGroup =
+  | 'listen'
+  | 'identity'
+  | 'secrets'
+  | 'origin-health'
+  | 'cache'
+  | 'large-cache'
+  | 'compression'
+  | 'limit-cc'
+  | 'access-log'
+  | 'trust'
+  | 'cert-update'
+  | 'runtime-log'
 
-/** Display titles shared by the wizard table and the env renderer. */
-export const SIZING_GROUP_LABEL: Record<SizingGroup, string> = {
-  runtime: '进程与连接',
-  'memory-cache': '内存与普通缓存',
-  'large-cache': '大对象缓存',
-  origin: '回源',
-  logging: '日志',
+/**
+ * Section numbers from `edge.env.example`.
+ *
+ * Rendered in the section banner so the generated file's `# --- 5. 普通缓存与
+ * Redis` lines are byte-identical to the documented example.
+ */
+export const SIZING_GROUP_INDEX: Record<SizingGroup, number> = {
+  listen: 1,
+  identity: 2,
+  secrets: 3,
+  'origin-health': 4,
+  cache: 5,
+  'large-cache': 6,
+  compression: 7,
+  'limit-cc': 8,
+  'access-log': 9,
+  trust: 10,
+  'cert-update': 11,
+  'runtime-log': 12,
 }
+
+/** Section titles copied verbatim from `edge.env.example`. */
+export const SIZING_GROUP_LABEL: Record<SizingGroup, string> = {
+  listen: '监听、TLS 与管理面',
+  identity: '节点身份与控制面',
+  secrets: '密钥、规则包与 WAF 数据',
+  'origin-health': '源站连接与健康检查',
+  cache: '普通缓存与 Redis',
+  'large-cache': '大对象缓存与 Range',
+  compression: '内容压缩与下游连接',
+  'limit-cc': '限流、CC 与 WAF 上报',
+  'access-log': '访问日志',
+  trust: '反向代理与信任头',
+  'cert-update': '证书与系统升级',
+  'runtime-log': '日志',
+}
+
+/** Render order, matching the numbered sections of `edge.env.example`. */
+export const SIZING_GROUP_ORDER: SizingGroup[] = [
+  'listen',
+  'identity',
+  'secrets',
+  'origin-health',
+  'cache',
+  'large-cache',
+  'compression',
+  'limit-cc',
+  'access-log',
+  'trust',
+  'cert-update',
+  'runtime-log',
+]
 
 /**
  * `CACHE_BACKEND` as accepted by `apps/edge/src/cache/mod.rs`.
@@ -115,6 +183,14 @@ export interface EdgeSizingItem {
   reason: string
   /** Set when the operator typed the value instead of the default formula. */
   overridden?: boolean
+  /**
+   * True for a documented default the wizard does not derive from hardware.
+   *
+   * These are rendered commented out (`# KEY=value`) exactly like
+   * `edge.env.example`, so the generated file still shows the full parameter
+   * surface without inventing values that look tuned.
+   */
+  documentedOnly?: boolean
 }
 
 export interface EdgeSizingPlan {
@@ -214,12 +290,19 @@ export const DEPLOYMENT_LABEL: Record<EdgeDeploymentMode, string> = {
 }
 
 export const DEPLOYMENT_DESC: Record<EdgeDeploymentMode, string> = {
-  remote: '管理面监听 0.0.0.0:8081，AGENT_URL 指向本节点公网 IP；请用安全组只放行控制面访问 8081。',
-  'same-host': '管理面只监听 127.0.0.1:8081，控制面通过回环地址回调，最安全。',
+  remote: '管理面监听 0.0.0.0:8082，AGENT_URL 指向本节点公网 IP；请用安全组只放行控制面访问 8082。',
+  'same-host': '管理面只监听 127.0.0.1:8082，控制面通过回环地址回调，最安全。',
   custom: '手动填写管理面监听与控制面可达地址，适合内网专线、NAT 或独立管理网。',
 }
 
-const DEFAULT_ADMIN_PORT = '8081'
+/**
+ * Management-plane port used by the wizard.
+ *
+ * Must match `EDGE_ADMIN_LISTEN` in `edge.env.example` (8082). The edge's own
+ * default `EDGE_LISTEN` is `0.0.0.0:8081`, so using 8081 for management would
+ * collide with the data-plane listener on a freshly generated node.
+ */
+export const DEFAULT_ADMIN_PORT = '8082'
 
 export type ItemEditUnit = 'bytes' | 'ms' | 'count'
 
@@ -864,7 +947,7 @@ export function recommendEdgeConfig(
     {
       key: 'EDGE_WORKER_THREADS',
       value: String(workerThreads),
-      group: 'runtime',
+      group: 'listen',
       overridden: workerOverridden,
       reason: workerOverridden
         ? `手工指定为 ${workerThreads}；建议不超过 CPU 核数（${cores}）`
@@ -873,7 +956,7 @@ export function recommendEdgeConfig(
     {
       key: 'EDGE_COMPRESSION_LEVEL',
       value: String(compressionLevel),
-      group: 'runtime',
+      group: 'compression',
       reason:
         cores >= 8
           ? '核数充足，用级别 5 换取更小体积'
@@ -884,7 +967,7 @@ export function recommendEdgeConfig(
     {
       key: 'DOWNSTREAM_KEEPALIVE_REQUESTS',
       value: String(keepaliveRequests),
-      group: 'runtime',
+      group: 'compression',
       reason:
         bandwidth >= 2000
           ? '高带宽节点单连接可承载更多请求，减少重复建连'
@@ -893,7 +976,7 @@ export function recommendEdgeConfig(
     {
       key: 'EDGE_SHIELD_DISABLED',
       value: shield ? 'true' : 'false',
-      group: 'runtime',
+      group: 'identity',
       reason: shield
         ? 'Origin Shield 必须忽略域名里的 shield_url，否则缓存未命中会回源到自己，形成回源环'
         : '普通边缘节点必须为 false，才会使用管理员配置的 Shield 节点',
@@ -901,7 +984,7 @@ export function recommendEdgeConfig(
     {
       key: 'CACHE_BACKEND',
       value: cacheBackend,
-      group: 'memory-cache',
+      group: 'cache',
       overridden: requestedCacheBackend !== 'auto' && !backendDowngraded,
       reason: backendDowngraded
         ? `请求的 ${requestedCacheBackend} 在当前硬件/Redis 条件下不可用，已降级为 ${cacheBackend}`
@@ -914,7 +997,7 @@ export function recommendEdgeConfig(
     {
       key: 'CACHE_MAX_BYTES',
       value: String(memoryCacheBytes),
-      group: 'memory-cache',
+      group: 'cache',
       overridden: memOverridden,
       reason: memOverridden
         ? `手工指定为 ${humanBytes(memoryCacheBytes)}`
@@ -923,7 +1006,7 @@ export function recommendEdgeConfig(
     {
       key: 'CACHE_CAPACITY',
       value: String(cacheCapacity),
-      group: 'memory-cache',
+      group: 'cache',
       reason: `按 ${hw.workload === 'video'
         ? largeCacheEnabled
           ? '视频小对象 256 KiB'
@@ -936,7 +1019,7 @@ export function recommendEdgeConfig(
     {
       key: 'CACHE_TTL',
       value: String(cacheTtlSecs),
-      group: 'memory-cache',
+      group: 'cache',
       reason:
         hw.workload === 'video'
           ? '点播内容变化慢，默认 TTL 取 1 小时'
@@ -947,7 +1030,7 @@ export function recommendEdgeConfig(
     {
       key: 'MAX_CACHEABLE_BODY',
       value: String(maxCacheableBody),
-      group: 'memory-cache',
+      group: 'cache',
       reason: largeCacheEnabled
         ? `比大缓存门槛（${humanBytes(minObjectBytes)}）小 1 字节，避免两层校验重叠或出现不缓存空洞`
         : '未启用大对象缓存，8 MiB 以内的响应走内存缓存',
@@ -958,7 +1041,7 @@ export function recommendEdgeConfig(
     items.push({
       key: 'DISK_CACHE_MAX_BYTES',
       value: String(diskCacheBytes),
-      group: 'memory-cache',
+      group: 'cache',
       reason: `取可用磁盘的 ${largeCacheEnabled ? '20%' : '50%'}，其余留给${largeCacheEnabled ? '大对象缓存、' : ''
         }证书、日志与 WAF 规则包`,
     })
@@ -966,7 +1049,7 @@ export function recommendEdgeConfig(
   items.push({
     key: 'EDGE_COMPRESSED_CACHE_MAX_BYTES',
     value: String(compressedCacheBytes),
-    group: 'memory-cache',
+    group: 'compression',
     reason: '内存的 5% 用于预压缩变体，上限 512 MiB',
   })
 
@@ -1058,7 +1141,7 @@ export function recommendEdgeConfig(
     {
       key: 'ORIGIN_CONNECT_TIMEOUT_MS',
       value: String(connectTimeoutMs),
-      group: 'origin',
+      group: 'origin-health',
       reason:
         bandwidth > 0 && bandwidth <= 50
           ? '出口带宽较小，建连慢时多给一点时间再切换源站'
@@ -1067,13 +1150,13 @@ export function recommendEdgeConfig(
     {
       key: 'ORIGIN_READ_TIMEOUT_MS',
       value: String(readTimeoutMs),
-      group: 'origin',
+      group: 'origin-health',
       reason: `首字节等待上限，按业务类型取 ${readTimeoutMs / 1000} 秒`,
     },
     {
       key: 'ORIGIN_STREAM_READ_TIMEOUT_MS',
       value: String(streamReadTimeoutMs),
-      group: 'origin',
+      group: 'origin-health',
       reason:
         hw.workload === 'video'
           ? '大视频首字节可能很慢，放宽到 3 分钟'
@@ -1082,13 +1165,13 @@ export function recommendEdgeConfig(
     {
       key: 'RANGE_FILL_MAX_BYTES',
       value: String(rangeFillBytes),
-      group: 'origin',
+      group: 'large-cache',
       reason: '预热时单次 Range 前缀上限，避免为冷启动拉取过多数据',
     },
     {
       key: 'ACCESS_LOG_BUFFER',
       value: String(accessLogBuffer),
-      group: 'logging',
+      group: 'access-log',
       reason: `${cores} 核按每核 500 条预留，缓冲越大越能吸收上报抖动`,
     },
   )
@@ -1101,7 +1184,7 @@ export function recommendEdgeConfig(
       {
         key: 'CACHE_FLIGHT_TIMEOUT_MS',
         value: String(clamp(bandwidth >= 5000 ? 500 : 250, ...EDGE_LIMITS.cacheFlightTimeout)),
-        group: 'runtime',
+        group: 'cache',
         reason:
           bandwidth >= 5000
             ? '调优项：高带宽节点通常跨机架访问 Redis，放宽合并锁超时以减少降级'
@@ -1110,10 +1193,24 @@ export function recommendEdgeConfig(
       {
         key: 'CC_REDIS_TIMEOUT_MS',
         value: String(clamp(50, ...EDGE_LIMITS.ccRedisTimeout)),
-        group: 'runtime',
+        group: 'limit-cc',
         reason: '调优项：跨节点 CC 计数单次往返预算，超过后退化为进程内限流',
       },
     )
+  }
+
+  // Knobs the docs describe but hardware cannot infer. Listing them (rendered
+  // commented out) keeps the wizard's parameter surface identical to
+  // `edge.env.example` instead of silently omitting whole families of settings.
+  for (const entry of documentedOnlyItems()) {
+    if (items.some((item) => item.key === entry.key)) continue
+    items.push({
+      key: entry.key,
+      value: entry.value,
+      group: entry.group,
+      documentedOnly: true,
+      reason: '文档默认值，向导不按硬件推导；按需取消注释',
+    })
   }
 
   // ------------------------------------------------- per-item overrides
@@ -1262,11 +1359,45 @@ export interface EdgeEnvInput {
   generatedAt?: Date
 }
 
-const GROUP_TITLE = SIZING_GROUP_LABEL
+/**
+ * Documented defaults for one section, keyed by the section title shared with
+ * `edge.env.example`.
+ *
+ * The wizard derives a subset of the parameters from hardware. Everything else
+ * is still part of the documented surface, so the generated file lists it as a
+ * commented default: the operator sees the full knob list, and nothing looks
+ * tuned that was not actually computed.
+ */
+const DOC_BY_TITLE = new Map(
+  EDGE_ENV_DEFAULTS.map((section) => [section.title, section.entries] as const),
+)
 
-const GROUP_ORDER: SizingGroup[] = ['runtime', 'memory-cache', 'large-cache', 'origin', 'logging']
+function documentedEntries(group: SizingGroup) {
+  return DOC_BY_TITLE.get(SIZING_GROUP_LABEL[group]) ?? []
+}
 
 const RULE = '# ' + '='.repeat(50)
+
+/**
+ * Documented entries that no section of the sizing plan derives.
+ *
+ * Returns them in `edge.env.example` order, tagged with the section they belong
+ * to, so the wizard's table and the generated file both show the full surface.
+ */
+function documentedOnlyItems(): { key: string; value: string; group: SizingGroup }[] {
+  const titleToGroup = new Map<SizingGroup, string>()
+  for (const group of SIZING_GROUP_ORDER) {
+    titleToGroup.set(group, SIZING_GROUP_LABEL[group])
+  }
+  const out: { key: string; value: string; group: SizingGroup }[] = []
+  for (const group of SIZING_GROUP_ORDER) {
+    const entries = DOC_BY_TITLE.get(SIZING_GROUP_LABEL[group]) ?? []
+    for (const entry of entries) {
+      out.push({ key: entry.key, value: entry.value, group })
+    }
+  }
+  return out
+}
 
 function envLine(key: string, value: string): string {
   // Values are written unquoted: systemd EnvironmentFile and dotenvy treat the
@@ -1288,22 +1419,43 @@ function portOf(listen: string): string {
 /**
  * Render the complete `edge.env` for one node.
  *
- * Sections mirror `edge.env.example` so an operator who already knows that file
- * can diff the two; every sizing value carries a one-line reason so the numbers
- * stay auditable without reading the wizard's source.
+ * Sections, titles and order are copied from `edge.env.example`, so the file an
+ * operator downloads can be diffed against the repository copy. Parameters the
+ * wizard derives carry a one-line reason; the rest are printed as commented
+ * documented defaults (`# KEY=value`).
  */
 export function renderEdgeEnvFile(input: EdgeEnvInput): string {
   const { hardware: hw, plan } = input
   const shield = hw.role === 'shield'
   const lines: string[] = []
+  const emitted = new Set<string>()
 
   const httpListen = input.httpListen.trim() || '0.0.0.0:80'
-  const adminListen = input.adminListen.trim() || '127.0.0.1:8081'
+  const adminListen = input.adminListen.trim() || `127.0.0.1:${DEFAULT_ADMIN_PORT}`
   const agentUrl = input.agentUrl.trim().replace(/\/+$/, '')
   const controlUrl = input.controlUrl.trim().replace(/\/+$/, '')
   const redisUrl = input.redisUrl.trim()
   const cacheRedisUrl = input.cacheRedisUrl.trim()
   const redisBackend = plan.metrics.cacheBackend === 'redis'
+
+  // Keys the plan *derives* from hardware: those are written once, as active
+  // lines, in their own section. A documented default in an earlier section must
+  // not shadow them (e.g. LARGE_CACHE_MIN_OBJECT_BYTES in section 5 vs 6), but
+  // `documentedOnly` items are excluded here so they still render as comments.
+  const derivedKeys = new Set(
+    plan.items.filter((item) => !item.documentedOnly).map((item) => item.key),
+  )
+
+  const push = (key: string, value: string) => {
+    if (emitted.has(key)) return
+    emitted.add(key)
+    lines.push(envLine(key, value))
+  }
+  const pushDoc = (key: string, value: string) => {
+    if (emitted.has(key) || derivedKeys.has(key)) return
+    emitted.add(key)
+    lines.push(value ? `# ${envLine(key, value)}` : `# ${key}=`)
+  }
 
   lines.push(RULE)
   lines.push(`# Lagran 边缘节点环境配置 · ${input.nodeId}`)
@@ -1320,116 +1472,155 @@ export function renderEdgeEnvFile(input: EdgeEnvInput): string {
   lines.push('#   3. sudo systemctl restart lagran-edge')
   lines.push('#')
   lines.push('# 注意：AGENT_TOKEN 是该节点的身份凭证，等同密码，文件权限必须是 600。')
+  lines.push('# 分区与参数顺序对齐仓库根目录 edge.env.example；以 # 开头的是文档默认值，按需取消注释。')
   lines.push(RULE)
   lines.push('')
 
-  lines.push('# ----------------------------------- 节点身份与控制面')
-  lines.push('# 这几项决定节点能否连上控制面，必须与控制台预注册的信息一致。')
-  lines.push(envLine('CONTROL_URL', controlUrl || 'http://<控制面地址>:8080'))
-  lines.push(envLine('NODE_ID', input.nodeId))
-  lines.push(envLine('NODE_REGION', input.region || 'default'))
-  lines.push(envLine('PUBLIC_IP', input.publicIp))
-  if (agentUrl) {
-    lines.push('# 控制面回调本节点的地址，必须与下面的 EDGE_ADMIN_LISTEN 对应且控制面可达。')
-    lines.push(envLine('AGENT_URL', agentUrl))
-  } else {
-    lines.push('# 未设置 AGENT_URL：Edge 会推导为 http://127.0.0.1:<管理端口>，跨机部署时控制面无法回调。')
-    lines.push('# AGENT_URL=http://<控制面可达地址>:8081')
-  }
-  lines.push(envLine('AGENT_TOKEN', input.token))
-  lines.push('# 管理面监听：purge / 证书 / ACME 回调都走这里；只允许控制面来源访问，不要暴露给访客。')
-  lines.push(envLine('EDGE_ADMIN_LISTEN', adminListen))
-  lines.push('')
+  for (const group of SIZING_GROUP_ORDER) {
+    const derived = plan.items.filter((item) => item.group === group && !item.documentedOnly)
 
-  lines.push('# ---------------------------------------------- 监听')
-  lines.push(envLine('EDGE_LISTEN', httpListen))
-  if (input.httpsEnabled) {
-    const httpsListen = input.httpsListen.trim() || '0.0.0.0:443'
-    lines.push('# 已启用 HTTPS：证书由控制面同步到 CERT_DIR，无需手工放置。')
-    lines.push(envLine('EDGE_HTTPS_LISTEN', httpsListen))
-    const httpsPort = portOf(httpsListen)
-    if (httpsPort && httpsPort !== '443') {
-      lines.push('# HTTPS 不在 443 时，HTTP→HTTPS 跳转需要显式指定端口。')
-      lines.push(envLine('EDGE_HTTPS_REDIRECT_PORT', httpsPort))
+    lines.push(`# ${'-'.repeat(18)} ${SIZING_GROUP_INDEX[group]}. ${SIZING_GROUP_LABEL[group]}`)
+
+    // Inputs the wizard collected directly rather than deriving from hardware.
+    if (group === 'listen') {
+      push('EDGE_LISTEN', httpListen)
+      if (input.httpsEnabled) {
+        const httpsListen = input.httpsListen.trim() || '0.0.0.0:443'
+        lines.push('# 已启用 HTTPS：证书由控制面同步到 CERT_DIR，无需手工放置。')
+        push('EDGE_HTTPS_LISTEN', httpsListen)
+        const httpsPort = portOf(httpsListen)
+        if (httpsPort && httpsPort !== '443') {
+          lines.push('# HTTPS 不在 443 时，HTTP→HTTPS 跳转需要显式指定端口。')
+          push('EDGE_HTTPS_REDIRECT_PORT', httpsPort)
+        }
+      } else {
+        lines.push('# 暂不启用 HTTPS；域名开启 HTTPS 后补上 EDGE_HTTPS_LISTEN 并重启。')
+        pushDoc('EDGE_HTTPS_LISTEN', '0.0.0.0:443')
+      }
+      lines.push('# 管理面监听：purge / 证书 / ACME 回调都走这里；只允许控制面来源访问，不要暴露给访客。')
+      push('EDGE_ADMIN_LISTEN', adminListen)
     }
-  } else {
-    lines.push('# 暂不启用 HTTPS；域名开启 HTTPS 后补上 EDGE_HTTPS_LISTEN 并重启。')
-    lines.push('# EDGE_HTTPS_LISTEN=0.0.0.0:443')
-  }
-  lines.push('')
 
-  for (const group of GROUP_ORDER) {
-    const groupItems = plan.items.filter((item) => item.group === group)
-    if (!groupItems.length) continue
-    lines.push(`# ${'-'.repeat(18)} ${GROUP_TITLE[group]}（按硬件推导）`)
-    for (const item of groupItems) {
+    if (group === 'identity') {
+      lines.push('# 这几项决定节点能否连上控制面，必须与控制台预注册的信息一致。')
+      push('CONTROL_URL', controlUrl || 'http://<控制面地址>:8080')
+      push('NODE_ID', input.nodeId)
+      push('NODE_REGION', input.region || 'default')
+      push('PUBLIC_IP', input.publicIp)
+      if (agentUrl) {
+        lines.push('# 控制面回调本节点的地址，必须与上面的 EDGE_ADMIN_LISTEN 对应且控制面可达。')
+        push('AGENT_URL', agentUrl)
+      } else {
+        lines.push('# 未设置 AGENT_URL：Edge 会推导为 http://127.0.0.1:<管理端口>，跨机部署时控制面无法回调。')
+        pushDoc('AGENT_URL', 'http://<控制面可达地址>:8082')
+      }
+      push('AGENT_TOKEN', input.token)
+    }
+
+    if (group === 'secrets') {
+      if (input.wafRulepackSecret.trim()) {
+        lines.push('# 必须与控制面 /etc/lagran/control.env 的 WAF_RULEPACK_SECRET 完全一致。')
+        push('WAF_RULEPACK_SECRET', input.wafRulepackSecret.trim())
+      } else {
+        lines.push('# [生产必填] 需与控制面 WAF_RULEPACK_SECRET 完全一致，否则签名规则包验签失败。')
+        pushDoc('WAF_RULEPACK_SECRET', '')
+      }
+      if (input.challengeSecret.trim()) {
+        lines.push('# 多节点必须配置同一个 CHALLENGE_SECRET，否则质询无法跨节点通过。')
+        push('CHALLENGE_SECRET', input.challengeSecret.trim())
+      } else {
+        lines.push('# [多节点必填] 留空时由各节点自己的 AGENT_TOKEN 派生，跨节点质询会失败。')
+        pushDoc('CHALLENGE_SECRET', '')
+      }
+    }
+
+    if (group === 'cache') {
+      if (redisUrl) {
+        lines.push('# 共享 Redis：CC 计数与分布式限流用它跨节点共享；区域实例即可，无需与控制面同一台。')
+        push('REDIS_URL', redisUrl)
+      } else {
+        lines.push('# 未配置 REDIS_URL：CC 计数与分布式限流为单节点状态；多节点部署请填写区域 Redis。')
+        pushDoc('REDIS_URL', 'redis://127.0.0.1:6379/0')
+      }
+      if (cacheRedisUrl) {
+        if (redisBackend) {
+          lines.push('# 专用于 L2 共享缓存。')
+          push('CACHE_REDIS_URL', cacheRedisUrl)
+        } else {
+          lines.push('# 当前 CACHE_BACKEND 未使用 Redis L2；改为 redis 后启用下面的地址。')
+          pushDoc('CACHE_REDIS_URL', cacheRedisUrl)
+        }
+      } else if (redisBackend) {
+        lines.push('# 留空则复用 REDIS_URL；想给缓存单独一个库时在这里填写。')
+        pushDoc('CACHE_REDIS_URL', '')
+      } else {
+        lines.push('# 仅当 CACHE_BACKEND=redis 时启用；留空复用 REDIS_URL。')
+        pushDoc('CACHE_REDIS_URL', '')
+      }
+    }
+
+    if (group === 'cert-update') {
+      lines.push('# 数据目录：对应 install.sh 默认的 /var/lib/lagran；自定义安装请同步修改。')
+      push('CERT_DIR', '/var/lib/lagran/certs')
+    }
+
+    if (group === 'access-log') {
+      push('ACCESS_LOG_PATH', '/var/lib/lagran/access.log')
+    }
+
+    if (group === 'runtime-log') {
+      for (const item of derived) {
+        lines.push(`# ${item.reason}`)
+        push(item.key, item.value)
+      }
+      push('RUST_LOG', 'lagran_edge=info,edge=info,tower_http=info')
+      lines.push('')
+      continue
+    }
+
+    for (const item of derived) {
       lines.push(`# ${item.reason}`)
-      lines.push(envLine(item.key, item.value))
+      push(item.key, item.value)
+    }
+
+    // Everything else this section documents, including the knobs the wizard
+    // shows in its table but cannot derive: printed as commented defaults so the
+    // file still exposes the full parameter surface.
+    for (const entry of documentedEntries(group)) {
+      if (emitted.has(entry.key)) continue
+      // Paths the wizard rewrites to the install.sh data directory keep their
+      // generated value (already emitted above) instead of the example's ./data.
+      pushDoc(entry.key, entry.activeInExample || entry.value ? entry.value : '')
+    }
+
+    if (group === 'cache') {
+      lines.push('# 数据目录：对应 install.sh 默认的 /var/lib/lagran；自定义安装请同步修改。')
+      push('DISK_CACHE_DIR', '/var/lib/lagran/cache')
+    }
+
+    if (group === 'secrets') {
+      push('WAF_RULEPACK_CACHE_DIR', '/var/lib/lagran/waf-rulepacks')
+    }
+
+    if (group === 'large-cache' && plan.metrics.largeCacheEnabled) {
+      push('LARGE_CACHE_DIR', '/var/lib/lagran/large-cache')
+    }
+
+    lines.push('')
+  }
+
+  // Anything the plan produced that no section claimed still gets written,
+  // so a future sizing knob cannot silently disappear from the file.
+  const orphans = plan.items.filter((item) => !emitted.has(item.key))
+  if (orphans.length) {
+    lines.push('# ---------------------------------- 其他推导参数')
+    for (const item of orphans) {
+      lines.push(`# ${item.reason}`)
+      push(item.key, item.value)
     }
     lines.push('')
   }
 
-  lines.push('# ------------------------------------------- 数据目录')
-  lines.push('# 以下路径对应 install.sh 默认数据目录 /var/lib/lagran；自定义安装请同步修改。')
-  lines.push('CERT_DIR=/var/lib/lagran/certs')
-  lines.push('DISK_CACHE_DIR=/var/lib/lagran/cache')
-  if (plan.metrics.largeCacheEnabled) {
-    lines.push('LARGE_CACHE_DIR=/var/lib/lagran/large-cache')
-  }
-  lines.push('WAF_RULEPACK_CACHE_DIR=/var/lib/lagran/waf-rulepacks')
-  lines.push('# 如需 WAF Geo/ASN 名单，把 MaxMind 数据库放到下列路径（启动时加载）：')
-  lines.push('# GEOIP_COUNTRY_DB=/var/lib/lagran/maxmind/GeoLite2-Country.mmdb')
-  lines.push('# GEOIP_ASN_DB=/var/lib/lagran/maxmind/GeoLite2-ASN.mmdb')
-  lines.push('')
-
-  lines.push('# ---------------------------------- 共享 Redis 与密钥')
-  if (redisUrl) {
-    lines.push('# 共享 Redis：CC 计数与分布式限流用它跨节点共享；区域实例即可，无需与控制面同一台。')
-    lines.push(envLine('REDIS_URL', redisUrl))
-    if (redisBackend && !cacheRedisUrl) {
-      lines.push('# CACHE_BACKEND=redis 且未单独指定，L2 缓存与合并锁复用上面的 REDIS_URL。')
-    }
-  } else {
-    lines.push('# 未配置 REDIS_URL：CC 计数与分布式限流为单节点状态；多节点部署请填写区域 Redis。')
-    lines.push('# REDIS_URL=redis://127.0.0.1:6379/0')
-  }
-  if (cacheRedisUrl) {
-    if (redisBackend) {
-      lines.push('# 专用于 L2 共享缓存。')
-      lines.push(envLine('CACHE_REDIS_URL', cacheRedisUrl))
-    } else {
-      lines.push('# 当前 CACHE_BACKEND 未使用 Redis L2；改为 redis 后启用下面的地址。')
-      lines.push(`# CACHE_REDIS_URL=${cacheRedisUrl}`)
-    }
-  } else if (redisBackend) {
-    lines.push('# 留空则复用 REDIS_URL；想给缓存单独一个库时在这里填写。')
-    lines.push('# CACHE_REDIS_URL=')
-  } else {
-    lines.push('# 仅当 CACHE_BACKEND=redis 时启用；留空复用 REDIS_URL。')
-    lines.push('# CACHE_REDIS_URL=')
-  }
-  if (input.challengeSecret.trim()) {
-    lines.push('# 多节点必须配置同一个 CHALLENGE_SECRET，否则质询无法跨节点通过。')
-    lines.push(envLine('CHALLENGE_SECRET', input.challengeSecret.trim()))
-  } else {
-    lines.push('# [多节点必填] 留空时由各节点自己的 AGENT_TOKEN 派生，跨节点质询会失败。')
-    lines.push('# CHALLENGE_SECRET=')
-  }
-  if (input.wafRulepackSecret.trim()) {
-    lines.push('# 必须与控制面 /etc/lagran/control.env 的 WAF_RULEPACK_SECRET 完全一致。')
-    lines.push(envLine('WAF_RULEPACK_SECRET', input.wafRulepackSecret.trim()))
-  } else {
-    lines.push('# [生产必填] 需与控制面 WAF_RULEPACK_SECRET 完全一致，否则签名规则包验签失败。')
-    lines.push('# WAF_RULEPACK_SECRET=')
-  }
-  lines.push('')
-
-  lines.push('# ----------------------------------------- 日志')
-  lines.push('RUST_LOG=lagran_edge=info,edge=info,tower_http=info')
-  lines.push('ACCESS_LOG_PATH=/var/lib/lagran/access.log')
-  lines.push('')
-  lines.push('# 前置代理（可选）：只有 Edge 前面还有 SLB / Cloudflare 时才填写可信网段。')
-  lines.push('# TRUSTED_PROXIES=10.0.0.0/8,2400:cb00::/32')
   lines.push('# 未列出的参数保持 Edge 默认值；完整清单见仓库根目录 edge.env.example。')
   lines.push('# 应用后可在节点上执行 `lagran-edge check-config` 校验 CONTROL_URL 与管理面监听。')
 
