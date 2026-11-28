@@ -515,7 +515,7 @@
                       <td
                         class="mono plan-value plan-value-cell"
                         :class="{ 'plan-editable': canEditItem(item.key) }"
-                        :title="canEditItem(item.key) ? '双击编辑' : ''"
+                        :title="cellTitle(item)"
                         @dblclick="startEdit(item)"
                       >
                         <span
@@ -782,6 +782,7 @@
 import {
   CACHE_BACKEND_LABEL,
   DEFAULT_ADMIN_PORT,
+  docItemKind,
   DEPLOYMENT_DESC,
   DEPLOYMENT_LABEL,
   EDGE_PROFILE_DEFAULTS,
@@ -903,8 +904,19 @@ function canEditItem(key: string): boolean {
   return isItemEditable(key)
 }
 
+/** Tooltip for a value cell: how to edit it, and whether it is active or a comment. */
+function cellTitle(item: EdgeSizingItem): string {
+  if (!canEditItem(item.key)) return '该参数不可在向导中修改'
+  const action = item.documentedOnly && docItemKind(item.key) === 'bool'
+    ? '双击切换 true / false'
+    : '双击编辑'
+  return item.documentedOnly ? `${action}（当前为文档默认值，修改后写入 edge.env）` : action
+}
+
 function startEdit(item: EdgeSizingItem) {
   if (!isItemEditable(item.key)) return
+  // A documented default is often a short token (`true`, `log`); prefilling the
+  // whole value makes "double-click to flip" need a manual select-all first.
   editingKey.value = item.key
   editingValue.value = formatItemInput(item.key, item.value)
   editError.value = ''

@@ -43,16 +43,26 @@ export function parseExample(text) {
     if (!current) continue
     const active = KEY_RE.exec(raw)
     if (active) {
-      current.entries.push({ key: active[1], value: active[2], active: true })
+      // An active line wins over an earlier commented example of the same key;
+      // `TRUSTED_PROXIES` documents both a commented sample and the real default.
+      const existing = current.entries.find((entry) => entry.key === active[1])
+      if (existing) {
+        existing.value = active[2]
+        existing.active = true
+      } else {
+        current.entries.push({ key: active[1], value: active[2], active: true })
+      }
       continue
     }
-    // Commented default: `# KEY=` or `# KEY=value`.
+    // Commented default: `# KEY=` or `# KEY=value`. Inline trailing comments
+    // (`# KEY=log   # log | block | allow`) describe the value, not its content.
     const commented = /^#[ \t]*([A-Z][A-Z0-9_]+)=(.*)$/.exec(raw)
     if (commented) {
       const key = commented[1]
+      const value = stripInlineComment(commented[2])
       // Keep the first occurrence only: later mentions are illustrative.
       if (!current.entries.some((entry) => entry.key === key)) {
-        current.entries.push({ key, value: commented[2].trim(), active: false })
+        current.entries.push({ key, value, active: false })
       }
     }
   }
@@ -60,6 +70,18 @@ export function parseExample(text) {
 }
 
 const escape = (value) => value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
+
+/**
+ * Drop a trailing `  # comment` from a commented default.
+ *
+ * Runs of two or more spaces before `#` separate the value from its explanation;
+ * a single `#` inside the value (a path or a colour) is left alone.
+ */
+function stripInlineComment(raw) {
+  const value = raw.trim()
+  const idx = value.search(/\s{2,}#/)
+  return idx === -1 ? value : value.slice(0, idx).trim()
+}
 
 export function renderModule(parsed) {
   const lines = [

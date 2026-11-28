@@ -344,9 +344,121 @@ export const ITEM_EDIT_RULES: Record<string, ItemEditRule> = {
   CC_REDIS_TIMEOUT_MS: { min: EDGE_LIMITS.ccRedisTimeout[0], max: EDGE_LIMITS.ccRedisTimeout[1], unit: 'ms' },
 }
 
-/** `LARGE_CACHE_ENABLED` is a boolean toggle handled specially by the wizard. */
+/**
+ * Numeric ranges for the documented defaults, copied from the same clamps in
+ * `apps/edge/src/config/mod.rs` (and a few module-local ones noted below).
+ *
+ * These keys are not derived from hardware, but the wizard still lets an
+ * operator type a value; without a range the table would happily emit a number
+ * the edge then silently re-clamps, so the file would not match what was typed.
+ */
+export const DOC_ITEM_EDIT_RULES: Record<string, ItemEditRule> = {
+  HEARTBEAT_INTERVAL: { min: 1, max: 3600, unit: 'count' },
+  CONFIG_SYNC_INTERVAL_SECS: { min: 5, max: 300, unit: 'count' },
+  WAF_BODY_MAX_BYTES: { min: 1024, max: 65536, unit: 'bytes' },
+  WAF_BODY_TIMEOUT_MS: { min: 100, max: 5000, unit: 'ms' },
+  WAF_BODY_MAX_CONCURRENT: { min: 1, max: 4096, unit: 'count' },
+  ORIGIN_DNS_TTL_SECS: { min: 1, max: 300, unit: 'count' },
+  ORIGIN_DNS_TIMEOUT_MS: { min: 100, max: 30_000, unit: 'ms' },
+  ORIGIN_HEALTH_FAIL_THRESHOLD: { min: 1, max: 20, unit: 'count' },
+  ORIGIN_HEALTH_RECOVER_THRESHOLD: { min: 1, max: 20, unit: 'count' },
+  ORIGIN_HEALTH_INTERVAL_SECS: { min: 5, max: 300, unit: 'count' },
+  ORIGIN_HEALTH_TIMEOUT_SECS: { min: 1, max: 120, unit: 'count' },
+  ORIGIN_HEALTH_CONCURRENCY: { min: 1, max: 256, unit: 'count' },
+  CACHE_L2_MAX_BODY: { min: MiB, max: 64 * MiB, unit: 'bytes' },
+  CACHE_L2_READ_TIMEOUT_MS: { min: 50, max: 10_000, unit: 'ms' },
+  CACHE_L2_WRITE_TIMEOUT_MS: { min: 250, max: 30_000, unit: 'ms' },
+  CACHE_FLIGHT_WAIT_MS: { min: 0, max: 30_000, unit: 'ms' },
+  LARGE_CACHE_FILL_MAX_BYTES: { min: 0, max: 4 * GiB, unit: 'bytes' },
+  EDGE_COMPRESSION_MIN_BYTES: { min: 0, max: MiB, unit: 'bytes' },
+  EDGE_ZSTD_LEVEL: { min: 1, max: 19, unit: 'count' },
+  EDGE_DEFLATE_LEVEL: { min: 1, max: 9, unit: 'count' },
+  EDGE_COMPRESSED_CACHE_ENTRIES: { min: 0, max: 1_000_000, unit: 'count' },
+  EDGE_COMPRESSED_CACHE_MAX_OBJECT: { min: 0, max: 64 * MiB, unit: 'bytes' },
+  DOWNSTREAM_KEEPALIVE_SECS: { min: 5, max: 3600, unit: 'count' },
+  DOWNSTREAM_H2_IDLE_SECS: { min: 5, max: 3600, unit: 'count' },
+  WEBSOCKET_IDLE_SECS: { min: 10, max: 86_400, unit: 'count' },
+  RATE_LIMIT_RPS: { min: 0, max: 1_000_000, unit: 'count' },
+  RATE_LIMIT_BURST: { min: 0, max: 1_000_000, unit: 'count' },
+  RATE_LIMIT_DOMAIN_GATE_FACTOR: { min: 1, max: 1_000, unit: 'count' },
+  RATE_LIMIT_MAX_BUCKETS: { min: 1_000, max: 5_000_000, unit: 'count' },
+  CC_SYNC_INTERVAL: { min: 2, max: 3600, unit: 'count' },
+  CC_STATIC_MULTIPLIER: { min: 1, max: 1_000, unit: 'count' },
+  CC_AUTH_DIVISOR: { min: 1, max: 1_000, unit: 'count' },
+  CC_DOWNLOAD_MULTIPLIER: { min: 1, max: 1_000, unit: 'count' },
+  CC_BEHAVIOR_SCORE: { min: 1, max: 20, unit: 'count' },
+  WAF_REPORT_INTERVAL: { min: 1, max: 3600, unit: 'count' },
+  ACCESS_LOG_REPORT_INTERVAL: { min: 1, max: 3600, unit: 'count' },
+}
+
+/**
+ * Documented defaults that are booleans or enums/strings.
+ *
+ * Booleans accept `true`/`false`; `enums` restricts a string to the values the
+ * edge actually parses, so a typo becomes a validation error instead of a
+ * silently ignored setting.
+ */
+export interface DocItemSpec {
+  kind: 'bool' | 'string' | 'enum'
+  /** Allowed values for `kind: 'enum'`. */
+  values?: string[]
+  /** Placeholder shown when the documented default is empty. */
+  placeholder?: string
+}
+
+export const DOC_ITEM_SPECS: Record<string, DocItemSpec> = {
+  EDGE_ADMIN_REQUIRE_TLS: { kind: 'bool' },
+  ALLOW_INSECURE_AGENT: { kind: 'bool' },
+  WAF_BODY_INSPECTION: { kind: 'bool' },
+  WAF_BODY_OVERSIZE_POLICY: { kind: 'enum', values: ['log', 'block', 'allow'] },
+  WAF_BODY_UNINSPECTABLE_POLICY: { kind: 'enum', values: ['log', 'block', 'allow'] },
+  EDGE_COMPRESSION: { kind: 'bool' },
+  EDGE_COMPRESSION_ALGORITHMS: { kind: 'string', placeholder: 'gzip' },
+  CC_BEHAVIOR_ENABLED: { kind: 'bool' },
+  WAF_REPORT: { kind: 'bool' },
+  ACCESS_LOG_JSON: { kind: 'bool' },
+  ACCESS_LOG_ENABLED: { kind: 'bool' },
+  ACCESS_LOG_REPORT: { kind: 'bool' },
+  TRUST_PROXY_HEADERS: { kind: 'bool' },
+  ORIGIN_URL: { kind: 'string', placeholder: 'https://example.com' },
+  EDGE_ADMIN_TLS_CERT: { kind: 'string', placeholder: '/etc/lagran/admin.crt' },
+  EDGE_ADMIN_TLS_KEY: { kind: 'string', placeholder: '/etc/lagran/admin.key' },
+  NODE_ID_FILE: { kind: 'string', placeholder: './data/edge-node-id' },
+  EDGE_AGENT_TOKEN: { kind: 'string', placeholder: '留空即不启用' },
+  METRICS_TOKEN: { kind: 'string', placeholder: '留空回退 AGENT_TOKEN' },
+  EDGE_DOMAIN: { kind: 'string', placeholder: '留空即多域名模式' },
+  GEOIP_COUNTRY_DB: { kind: 'string', placeholder: './data/maxmind/GeoLite2-Country.mmdb' },
+  GEOIP_ASN_DB: { kind: 'string', placeholder: './data/maxmind/GeoLite2-ASN.mmdb' },
+  CACHE_KEY_IGNORE_HEADERS: { kind: 'string', placeholder: 'accept-language,origin' },
+  CACHE_REDIS_PREFIX: { kind: 'string', placeholder: 'lagran:cache' },
+  CC_REDIS_PREFIX: { kind: 'string', placeholder: 'lagran:cc' },
+  RATE_LIMIT_REDIS_PREFIX: { kind: 'string', placeholder: 'lagran:rate' },
+  TRUSTED_PROXIES: { kind: 'string', placeholder: '留空即不信任任何代理' },
+  TRUSTED_EDGES: { kind: 'string', placeholder: '留空即一律剥除环路头' },
+  EDGE_UPDATE_HELPER: { kind: 'string', placeholder: '/opt/lagran/bin/lagran-edge-update' },
+  EDGE_UPDATE_REQUEST_PATH: { kind: 'string', placeholder: '/var/lib/lagran/edge-update.request' },
+}
+
+/**
+ * Whether the capacity table accepts a typed value for `key`.
+ *
+ * Covers the hardware-derived knobs, the documented defaults (`# KEY=value`
+ * lines an operator is expected to uncomment and tune), and
+ * `LARGE_CACHE_ENABLED`, which the wizard handles specially.
+ */
 export function isItemEditable(key: string): boolean {
-  return key === 'LARGE_CACHE_ENABLED' || key in ITEM_EDIT_RULES
+  return (
+    key === 'LARGE_CACHE_ENABLED' ||
+    key in ITEM_EDIT_RULES ||
+    key in DOC_ITEM_EDIT_RULES ||
+    key in DOC_ITEM_SPECS
+  )
+}
+
+/** How a documented-default key is edited, or `null` when it is not editable. */
+export function docItemKind(key: string): DocItemSpec['kind'] | 'number' | null {
+  if (key in DOC_ITEM_EDIT_RULES) return 'number'
+  return DOC_ITEM_SPECS[key]?.kind ?? null
 }
 
 const BYTE_UNITS: Record<string, number> = {
@@ -388,16 +500,36 @@ export function formatItemInput(key: string, value: string): string {
   return value
 }
 
+/** Shared boolean parser for env-style `true/false/1/0/on/off/yes/no`. */
+const TRUE_WORDS = new Set(['true', '1', 'on', 'yes'])
+const FALSE_WORDS = new Set(['false', '0', 'off', 'no'])
+
+export function parseEnvBool(raw: string): string | null {
+  const lowered = String(raw).trim().toLowerCase()
+  if (TRUE_WORDS.has(lowered)) return 'true'
+  if (FALSE_WORDS.has(lowered)) return 'false'
+  return null
+}
+
 /** Normalize a raw table edit; returns `null` when the value is not valid. */
 export function normalizeItemValue(key: string, raw: string): string | null {
   const value = String(raw).trim()
   if (key === 'LARGE_CACHE_ENABLED') {
-    const lowered = value.toLowerCase()
-    if (lowered === 'true' || lowered === '1') return 'true'
-    if (lowered === 'false' || lowered === '0') return 'false'
-    return null
+    return parseEnvBool(value)
   }
-  const rule = ITEM_EDIT_RULES[key]
+  // Documented defaults: booleans, enums and free-form strings.
+  const spec = DOC_ITEM_SPECS[key]
+  if (spec) {
+    if (spec.kind === 'bool') return parseEnvBool(value)
+    if (!value) return ''
+    if (spec.kind === 'enum') {
+      const lowered = value.toLowerCase()
+      return spec.values?.includes(lowered) ? lowered : null
+    }
+    // Strings must stay a single line: the value is written verbatim after `=`.
+    return /[\r\n]/.test(value) ? null : value
+  }
+  const rule = ITEM_EDIT_RULES[key] ?? DOC_ITEM_EDIT_RULES[key]
   if (!rule) return null
   if (rule.unit === 'bytes') {
     const bytes = parseByteInput(value)
@@ -413,7 +545,13 @@ export function normalizeItemValue(key: string, raw: string): string | null {
 /** Human-readable validation text for an editable item. */
 export function itemRuleHint(key: string): string {
   if (key === 'LARGE_CACHE_ENABLED') return '请输入 true 或 false'
-  const rule = ITEM_EDIT_RULES[key]
+  const spec = DOC_ITEM_SPECS[key]
+  if (spec) {
+    if (spec.kind === 'bool') return '请输入 true 或 false'
+    if (spec.kind === 'enum') return `可选值：${spec.values?.join(' / ')}`
+    return spec.placeholder ? `自由文本；示例：${spec.placeholder}` : '自由文本'
+  }
+  const rule = ITEM_EDIT_RULES[key] ?? DOC_ITEM_EDIT_RULES[key]
   if (!rule) return '该参数不可手工修改'
   if (rule.unit === 'bytes') {
     return `请输入 ${humanBytes(rule.min)} – ${humanBytes(rule.max)}；支持 1M / 4M / 1G 等写法`
@@ -1209,7 +1347,7 @@ export function recommendEdgeConfig(
       value: entry.value,
       group: entry.group,
       documentedOnly: true,
-      reason: '文档默认值，向导不按硬件推导；按需取消注释',
+      reason: docItemReason(entry.key),
     })
   }
 
@@ -1225,9 +1363,11 @@ export function recommendEdgeConfig(
     if (normalized === null) continue
     item.value = normalized
     item.overridden = true
+    // An operator who typed a value wants it written, not commented out.
+    item.documentedOnly = false
     const shown = /_BYTES$/.test(key)
       ? `${normalized}（${humanBytes(Number(normalized))}）`
-      : normalized
+      : normalized || '（空）'
     item.reason = `手工指定为 ${shown}；请确认与硬件和其他参数匹配`
   }
 
@@ -1384,6 +1524,54 @@ const RULE = '# ' + '='.repeat(50)
  * Returns them in `edge.env.example` order, tagged with the section they belong
  * to, so the wizard's table and the generated file both show the full surface.
  */
+/** One-line description for a documented default the wizard does not derive. */
+export function docItemReason(key: string): string {
+  const spec = DOC_ITEM_SPECS[key]
+  if (spec) {
+    if (spec.kind === 'bool') return '文档默认值，双击切换 true / false；改为生效行后写入 edge.env'
+    if (spec.kind === 'enum') {
+      return `文档默认值，双击选择 ${spec.values?.join(' / ')}；改为生效行后写入 edge.env`
+    }
+    return '文档默认值，双击可直接填写；改为生效行后写入 edge.env'
+  }
+  const rule = DOC_ITEM_EDIT_RULES[key]
+  if (rule) {
+    const unit = rule.unit === 'ms' ? 'ms' : rule.unit === 'bytes' ? '' : ''
+    return `文档默认值，双击填写 ${rule.min}–${rule.max}${unit}；改为生效行后写入 edge.env`
+  }
+  return '文档默认值，不可在向导中修改；需要时手工编辑 edge.env'
+}
+
+/**
+ * Keys the renderer emits from the wizard's own inputs rather than the plan.
+ *
+ * `EDGE_LISTEN`, `AGENT_URL`, `REDIS_URL`… come from the onboarding form. They
+ * are chosen values, so the capacity table must not list them as undocumented
+ * fallbacks (`文档默认`) just because the plan does not derive them.
+ */
+const WIZARD_INPUT_KEYS = new Set([
+  'EDGE_LISTEN',
+  'EDGE_HTTPS_LISTEN',
+  'EDGE_HTTPS_REDIRECT_PORT',
+  'EDGE_ADMIN_LISTEN',
+  'CONTROL_URL',
+  'NODE_ID',
+  'NODE_REGION',
+  'PUBLIC_IP',
+  'AGENT_URL',
+  'AGENT_TOKEN',
+  'REDIS_URL',
+  'CACHE_REDIS_URL',
+  'CHALLENGE_SECRET',
+  'WAF_RULEPACK_SECRET',
+  'CERT_DIR',
+  'DISK_CACHE_DIR',
+  'LARGE_CACHE_DIR',
+  'WAF_RULEPACK_CACHE_DIR',
+  'ACCESS_LOG_PATH',
+  'RUST_LOG',
+])
+
 function documentedOnlyItems(): { key: string; value: string; group: SizingGroup }[] {
   const titleToGroup = new Map<SizingGroup, string>()
   for (const group of SIZING_GROUP_ORDER) {
@@ -1393,6 +1581,7 @@ function documentedOnlyItems(): { key: string; value: string; group: SizingGroup
   for (const group of SIZING_GROUP_ORDER) {
     const entries = DOC_BY_TITLE.get(SIZING_GROUP_LABEL[group]) ?? []
     for (const entry of entries) {
+      if (WIZARD_INPUT_KEYS.has(entry.key)) continue
       out.push({ key: entry.key, value: entry.value, group })
     }
   }
@@ -1583,9 +1772,10 @@ export function renderEdgeEnvFile(input: EdgeEnvInput): string {
       push(item.key, item.value)
     }
 
-    // Everything else this section documents, including the knobs the wizard
-    // shows in its table but cannot derive: printed as commented defaults so the
-    // file still exposes the full parameter surface.
+    // Documented defaults the operator has not edited stay commented out, so the
+    // file exposes the full parameter surface without pretending those values
+    // were derived from this hardware. An edit turns the row active and it is
+    // written by the loop above instead.
     for (const entry of documentedEntries(group)) {
       if (emitted.has(entry.key)) continue
       // Paths the wizard rewrites to the install.sh data directory keep their
