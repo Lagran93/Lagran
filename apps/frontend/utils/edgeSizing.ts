@@ -290,19 +290,19 @@ export const DEPLOYMENT_LABEL: Record<EdgeDeploymentMode, string> = {
 }
 
 export const DEPLOYMENT_DESC: Record<EdgeDeploymentMode, string> = {
-  remote: '管理面监听 0.0.0.0:8082，AGENT_URL 指向本节点公网 IP；请用安全组只放行控制面访问 8082。',
-  'same-host': '管理面只监听 127.0.0.1:8082，控制面通过回环地址回调，最安全。',
+  remote: '管理面监听 0.0.0.0:8081，AGENT_URL 指向本节点公网 IP；请用安全组只放行控制面访问 8081。',
+  'same-host': '管理面只监听 127.0.0.1:8081，控制面通过回环地址回调，最安全。',
   custom: '手动填写管理面监听与控制面可达地址，适合内网专线、NAT 或独立管理网。',
 }
 
 /**
  * Management-plane port used by the wizard.
  *
- * Must match `EDGE_ADMIN_LISTEN` in `edge.env.example` (8082). The edge's own
- * default `EDGE_LISTEN` is `0.0.0.0:8081`, so using 8081 for management would
- * collide with the data-plane listener on a freshly generated node.
+ * Matches `EDGE_ADMIN_LISTEN` in `edge.env.example` and the install commands the
+ * control plane hands out. The edge refuses to start when the management port
+ * equals `EDGE_LISTEN`, so the example keeps the data plane on 80.
  */
-export const DEFAULT_ADMIN_PORT = '8082'
+export const DEFAULT_ADMIN_PORT = '8081'
 
 export type ItemEditUnit = 'bytes' | 'ms' | 'count'
 
@@ -1512,7 +1512,7 @@ export function renderEdgeEnvFile(input: EdgeEnvInput): string {
         push('AGENT_URL', agentUrl)
       } else {
         lines.push('# 未设置 AGENT_URL：Edge 会推导为 http://127.0.0.1:<管理端口>，跨机部署时控制面无法回调。')
-        pushDoc('AGENT_URL', 'http://<控制面可达地址>:8082')
+        pushDoc('AGENT_URL', 'http://<控制面可达地址>:8081')
       }
       push('AGENT_TOKEN', input.token)
     }

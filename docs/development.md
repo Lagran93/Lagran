@@ -168,9 +168,9 @@ cp ./certs/cert.pem ./data/certs/cdn.example.com.crt
 cp ./certs/key.pem ./data/certs/cdn.example.com.key
 
 # 2) 启动边缘（HTTP + HTTPS）
-EDGE_LISTEN=0.0.0.0:8081 \
-EDGE_ADMIN_LISTEN=127.0.0.1:8082 \
-AGENT_URL=http://127.0.0.1:8082 \
+EDGE_LISTEN=0.0.0.0:8082 \
+EDGE_ADMIN_LISTEN=127.0.0.1:8081 \
+AGENT_URL=http://127.0.0.1:8081 \
 EDGE_HTTPS_LISTEN=0.0.0.0:8443 \
 CERT_DIR=./data/certs \
 cargo run -p edge

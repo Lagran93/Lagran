@@ -69,9 +69,9 @@ lagran-dns:53（权威 DNS）── /api/v1/schedule → lagran-control
 | 端口 | 进程 | 说明 |
 |---|---|---|
 | `8080/tcp` | control | 控制面 API；生产只应通过反向代理暴露 |
-| `8081/tcp` | edge | 公共 HTTP 数据面 |
+| `8081/tcp` | edge | 管理/Agent 接口（数据面按 `EDGE_LISTEN`，生产为 80） |
 | `443/tcp` | edge | 公共 HTTPS 数据面（配置后） |
-| `8082/tcp` | edge | 管理/Agent 接口，建议 `127.0.0.1` 或内网 |
+| `80/tcp` | edge | 公共 HTTP 数据面（`EDGE_LISTEN`） |
 | `5432/tcp` | PostgreSQL | 仅内网 |
 | `6379/tcp` | Redis（可选） | 仅内网 |
 | `53/udp,tcp` | dns | 权威 DNS |
@@ -234,11 +234,11 @@ LOG_RETENTION_DAYS=90
 curl -fsS http://127.0.0.1:8080/health
 curl -fsS http://127.0.0.1:8080/ready
 
-# Edge 管理口
-curl -fsS http://127.0.0.1:8082/__lagran/health
+# Edge 管理口（EDGE_ADMIN_LISTEN）
+curl -fsS http://127.0.0.1:8081/__lagran/health
 
-# Edge 数据面（替换 Host）
-curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:8081/
+# Edge 数据面（EDGE_LISTEN，生产为 80；替换 Host）
+curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:80/
 
 # systemd
 systemctl status lagran-control --no-pager
@@ -1102,9 +1102,9 @@ DSL 仍然只检查 path/query/UA/Referer/Method/Header/IP，不读取请求体�
 NODE_ID=edge-01
 AGENT_TOKEN=<节点令牌>
 CONTROL_URL=https://control.example.com
-AGENT_URL=http://<内网IP>:8082
+AGENT_URL=http://<内网IP>:8081
 # 管理端口不要对公网开放：防火墙只放行控制面来源
-EDGE_ADMIN_LISTEN=0.0.0.0:8082
+EDGE_ADMIN_LISTEN=0.0.0.0:8081
 # Prometheus 抓取 /__lagran/metrics 的专用令牌（留空回退 AGENT_TOKEN）
 # METRICS_TOKEN=
 PUBLIC_IP=<公网IP>
@@ -1242,9 +1242,9 @@ Control 的 CONTROL_PUBLIC_URL
 
 | 变量 | 说明 |
 |---|---|
-| `EDGE_LISTEN` | 公共 HTTP，默认 `0.0.0.0:8081` |
+| `EDGE_LISTEN` | 公共 HTTP，代码默认 `0.0.0.0:8081`，部署示例用 `0.0.0.0:80` |
 | `EDGE_HTTPS_LISTEN` | 公共 HTTPS，留空关闭 |
-| `EDGE_ADMIN_LISTEN` | 管理/Agent，默认 `127.0.0.1:8082`；管理端点（含 `/__lagran/metrics`）要求节点 token，metrics 也可用 `METRICS_TOKEN` |
+| `EDGE_ADMIN_LISTEN` | 管理/Agent，默认 `127.0.0.1:8081`（必须与 `EDGE_LISTEN` 不同）；管理端点（含 `/__lagran/metrics`）要求节点 token，metrics 也可用 `METRICS_TOKEN` |
 | `NODE_ID` | 必须与控制台节点一致 |
 | `AGENT_TOKEN` | 节点独立 token，不是全局 token |
 | `METRICS_TOKEN` | Prometheus 抓取 edge metrics 的专用令牌；留空回退 `AGENT_TOKEN` |
@@ -2711,10 +2711,10 @@ ReadTimedout
 | 约 120 秒失败 | 视频流读空闲超时 |
 | 无 `x-lagran-*` 头、Caddy 报 upstream timeout | Caddy → Edge 层超时 |
 
-Caddy 在 Edge 前面时，建议：
+Caddy 在 Edge 前面时，建议（上游是 Edge 的 `EDGE_LISTEN` 数据面端口）：
 
 ```caddyfile
-reverse_proxy 127.0.0.1:8081 {
+reverse_proxy 127.0.0.1:80 {
     flush_interval -1
 }
 ```
@@ -3101,14 +3101,14 @@ Prometheus 指标包含：
 
 ```bash
 # 管理口
-curl -fsS http://127.0.0.1:8082/__lagran/health
+curl -fsS http://127.0.0.1:8081/__lagran/health
 # /__lagran/metrics 暴露逐域名流量，必须带节点 token 或 METRICS_TOKEN；
 # 两者都未配置时返回 401（本地调试可用 ALLOW_INSECURE_AGENT=true）。
 curl -fsS -H "X-Lagran-Agent-Token: $AGENT_TOKEN" \
-  http://127.0.0.1:8082/__lagran/metrics
+  http://127.0.0.1:8081/__lagran/metrics
 
-# 数据面健康
-curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:8081/__lagran/health
+# 数据面健康（EDGE_LISTEN，生产为 80）
+curl -fsS -H 'Host: cdn.example.com' http://127.0.0.1:80/__lagran/health
 ```
 
 `__lagran/metrics` 额外包含回源超时与流式转发指标：
@@ -3241,7 +3241,7 @@ status=304 + cache_status=REVALIDATED
 ```bash
 systemctl status lagran-control --no-pager
 systemctl status lagran-edge --no-pager
-ss -lntup | grep -E '8080|8081|8082|5432|6379|:53'
+ss -lntup | grep -E '8080|8081|5432|6379|:53'
 ```
 
 ### 8.2 备份
@@ -3503,7 +3503,7 @@ callback timeout after 5s: http://<edge>:8081/__lagran/cache-diagnose
 
 检查：
 
-1. `AGENT_URL` 是否指向管理端口（通常 8082）。
+1. `AGENT_URL` 是否指向管理端口（通常 8081）。
 2. 管理口防火墙是否放通控制面。
 3. `EDGE_ADMIN_LISTEN` 是否监听在控制面可达地址。
 4. 大文件是否被识别为下载流并使用 `Range`。
@@ -3518,8 +3518,8 @@ callback timeout after 5s: http://<edge>:8081/__lagran/cache-diagnose
 修正：
 
 ```env
-EDGE_ADMIN_LISTEN=0.0.0.0:8082
-AGENT_URL=http://<内网IP>:8082
+EDGE_ADMIN_LISTEN=0.0.0.0:8081
+AGENT_URL=http://<内网IP>:8081
 ```
 
 然后重启 Edge，并更新控制台节点 `agent_url`。
@@ -3542,7 +3542,7 @@ AGENT_URL=http://<内网IP>:8082
 
 ```bash
 curl -i -H "X-Lagran-Agent-Token: $AGENT_TOKEN" \
-  http://127.0.0.1:8082/__lagran/metrics
+  http://127.0.0.1:8081/__lagran/metrics
 ```
 
 ### 9.11 HTTPS/TLS 诊断失败
@@ -3694,7 +3694,7 @@ iptables -S
 生产建议：
 
 - 公网：80/443（Edge）、53（DNS）、443（控制台反代）
-- 内网：8080、8082、5432、6379
+- 内网：8080、8081、5432、6379
 - 不开放 Edge 管理口
 
 ---

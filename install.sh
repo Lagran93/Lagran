@@ -69,8 +69,8 @@ Environment:
   NODE_ID=...                    edge: node id, default hostname
   CONTROL_URL=...                edge/dns: default http://127.0.0.1:8080
   AGENT_URL=...                  edge: control callback URL
-  EDGE_LISTEN=...                edge: default 0.0.0.0:8081
-  EDGE_ADMIN_LISTEN=...          edge: default 127.0.0.1:8082
+  EDGE_LISTEN=...                edge: default 0.0.0.0:80
+  EDGE_ADMIN_LISTEN=...          edge: default 127.0.0.1:8081
   REDIS_URL=...                  edge: optional shared CC sliding-window Redis
   CC_REDIS_PREFIX=...            edge: default lagran:cc
   CC_REDIS_TIMEOUT_MS=...        edge: cross-node CC Redis budget (default 50)
@@ -504,9 +504,9 @@ write_edge_env() {
   [[ -n "${AGENT_TOKEN:-}" ]] || die "edge install requires AGENT_TOKEN (create a node in the console first)"
   local node_id="${NODE_ID:-$(hostname -s)}"
   local control_url="${CONTROL_URL:-http://127.0.0.1:8080}"
-  local edge_listen="${EDGE_LISTEN:-0.0.0.0:8081}"
-  local admin_listen="${EDGE_ADMIN_LISTEN:-127.0.0.1:8082}"
-  local agent_url="${AGENT_URL:-http://127.0.0.1:8082}"
+  local edge_listen="${EDGE_LISTEN:-0.0.0.0:80}"
+  local admin_listen="${EDGE_ADMIN_LISTEN:-127.0.0.1:8081}"
+  local agent_url="${AGENT_URL:-http://127.0.0.1:8081}"
   # Clearance cookies and challenge nonces must be signed with the same key on
   # every edge. Generate one per install; multi-edge deployments should pass the
   # same CHALLENGE_SECRET to each installer.
@@ -779,7 +779,7 @@ main_edge() {
 Edge installed.
   binary : ${BIN_DIR}/lagran-edge
   env    : ${CONF_DIR}/edge.env
-  health : http://127.0.0.1:8082/__lagran/health
+  health : http://127.0.0.1:8081/__lagran/health
 EOF
 }
 

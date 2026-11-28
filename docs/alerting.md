@@ -18,7 +18,7 @@ scrape_configs:
       type: Bearer
       credentials: <METRICS_TOKEN 或节点 AGENT_TOKEN>
     static_configs:
-      - targets: ['127.0.0.1:8082']
+      - targets: ['127.0.0.1:8081']
 ```
 
 ## 核心规则

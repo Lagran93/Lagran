@@ -477,15 +477,15 @@ sum(rate(lagran_edge_datapath_legacy_total[5m]))
    CONNECT 隧道，`--resolve` 被忽略，HTTPS 请求返回 `000` 并报
    `TLS connect error: unexpected eof`。脚本开头统一 `unset http_proxy …`。
    （`head-h2.sh`、`failover-https.sh`）
-2. **默认 `EDGE_ADMIN_LISTEN=127.0.0.1:8082` 被占用**：edge 启动即
+2. **默认 `EDGE_ADMIN_LISTEN=127.0.0.1:8081` 被占用**：edge 启动即
    `cannot bind … Address already in use (os error 98)` 退出，脚本后续全部超时。测试里
    显式置空（`EDGE_ADMIN_LISTEN=`），管理接口落到数据监听并要求 agent token。
 3. **`failover-https.sh` 从未注册节点**：`/api/v1/config` 因缺 per-node token 被拒，
    注册表为空 → 走 single-origin → `ORIGIN_URL` 默认 `https://example.com` → 全站
    404（`reason="status"`）。补 `POST /api/v1/nodes` 取 per-node token、传入
    `AGENT_TOKEN`、并在 cleanup 里删节点行（残留的 online 行会让下次 purge 扇出失败）。
-4. **同一主机上的第二个 edge 也会撞 8082**：`cc.sh` 的跨节点用例起第二个 edge 时没有置空
-   `EDGE_ADMIN_LISTEN`，第一个 edge 已占 `127.0.0.1:8082`，第二个进程启动即
+4. **同一主机上的第二个 edge 也会撞 8081**：`cc.sh` 的跨节点用例起第二个 edge 时没有置空
+   `EDGE_ADMIN_LISTEN`，第一个 edge 已占 `127.0.0.1:8081`，第二个进程启动即
    `Error: cannot bind EDGE_ADMIN_LISTEN … (os error 98)` 退出；随后 `get2` 全得到 502，
    "second edge receives shared ban" 与 header 断言双双失败，`bans/all` 也因 60 秒 TTL
    过期读出 `null`。修法：两个 edge 都显式 `EDGE_ADMIN_LISTEN=`，并把

@@ -1483,8 +1483,8 @@ RUST_LOG=edge=info,tower_http=warn
 | `NODE_REGION` | 否 | `local` | 区域标签，首次心跳写入；控制台已填非空区域时不会被心跳覆盖。 |
 | `PUBLIC_IP` | 调度必填 | 空 | 节点公网 IP，随心跳上报，DNS 调度返回这个地址。必须是对用户可访问的 IP。 |
 | `AGENT_URL` | 是 | 根据 `EDGE_ADMIN_LISTEN` / `EDGE_LISTEN` 推导 | 控制面回调边缘的地址（purge、证书、ACME）。应指向 **`EDGE_ADMIN_LISTEN` 管理端口**，例如 `http://IP:8081`；控制面必须能访问。 |
-| `EDGE_LISTEN` | 是 | `0.0.0.0:8081` | Pingora 公共 HTTP 监听：CDN 用户流量、WAF challenge verify、ACME HTTP-01 challenge。生产用 80。绑定具体 IP 时，Edge 会额外监听同端口的 loopback 地址，供内部缓存预热使用。 |
-| `EDGE_ADMIN_LISTEN` | 推荐 | 空 | 管理面监听：purge、证书加载、ACME challenge 下发、access-log、metrics。与控制面通信使用此端口；**不要对公网开放**，只允许控制面来源 IP（见「防火墙」）。为空时兼容旧模式，管理接口仍留在数据面。所有管理端点都要求节点 token；metrics 也可用 `METRICS_TOKEN`。 |
+| `EDGE_LISTEN` | 是 | 代码 `0.0.0.0:8081`，示例 `0.0.0.0:80` | Pingora 公共 HTTP 监听：CDN 用户流量、WAF challenge verify、ACME HTTP-01 challenge。**必须与 `EDGE_ADMIN_LISTEN` 不同端口**，否则启动报 `EDGE_ADMIN_LISTEN must differ from EDGE_LISTEN`；生产用 80。绑定具体 IP 时，Edge 会额外监听同端口的 loopback 地址，供内部缓存预热使用。 |
+| `EDGE_ADMIN_LISTEN` | 推荐 | 空（示例 `127.0.0.1:8081`） | 管理面监听：purge、证书加载、ACME challenge 下发、access-log、metrics。与控制面通信使用此端口；**不要对公网开放**，只允许控制面来源 IP（见「防火墙」）。为空时兼容旧模式，管理接口仍留在数据面。所有管理端点都要求节点 token；metrics 也可用 `METRICS_TOKEN`。 |
 | `EDGE_ADMIN_TLS_CERT` / `EDGE_ADMIN_TLS_KEY` | 否 | 空 | 管理端口的 TLS 证书链/私钥 PEM 路径，必须同时设置。设置后管理面只接受 HTTPS，控制面需配置 `AGENT_TLS_CA_FILE`（自签/内部 CA 时）。 |
 | `EDGE_ADMIN_REQUIRE_TLS` | 否 | `false` | 为 `true` 时，明文管理面会拒绝 `/certs/load`（证书私钥推送），启动时要求同时配置管理面 TLS。 |
 | `EDGE_HTTPS_LISTEN` | 否 | 空 | Pingora 公共 HTTPS 监听。生产用 `0.0.0.0:443`，需要已同步证书。为空表示不启用 TLS。 |
@@ -1626,12 +1626,12 @@ sudo chown root:lagran-edge /etc/lagran/admin/edge-01.key
 
 ```env
 # 管理面绑定控制面可达的内网地址；不要 0.0.0.0
-EDGE_ADMIN_LISTEN=10.0.0.21:8082
+EDGE_ADMIN_LISTEN=10.0.0.21:8081
 EDGE_ADMIN_TLS_CERT=/etc/lagran/admin/edge-01.crt
 EDGE_ADMIN_TLS_KEY=/etc/lagran/admin/edge-01.key
 # 证书/私钥未配置时启动直接失败；同时拒绝明文管理面的证书推送
 EDGE_ADMIN_REQUIRE_TLS=true
-AGENT_URL=https://10.0.0.21:8082
+AGENT_URL=https://10.0.0.21:8081
 ```
 
 控制面侧只需要 CA 证书（**不要**拷 CA/节点私钥）：
@@ -1646,7 +1646,7 @@ sudo install -m 0644 edge-admin-ca.crt /etc/lagran/edge-admin-ca.pem
 AGENT_TLS_CA_FILE=/etc/lagran/edge-admin-ca.pem
 ```
 
-控制台创建/编辑该节点时，`Agent URL` 填 `https://10.0.0.21:8082`。如果 `AGENT_URL`
+控制台创建/编辑该节点时，`Agent URL` 填 `https://10.0.0.21:8081`。如果 `AGENT_URL`
 用域名而不是 IP，必须**显式**设置 `EDGE_ADMIN_LISTEN` 为控制面可达地址（不要让控制面
 从域名推导，否则会退化为 `127.0.0.1:<port>`），并确保 DNS 在控制面可解析。
 
@@ -1659,8 +1659,8 @@ sudo journalctl -u lagran-edge -n 20 | grep -i "management listener"
 
 # 在 Edge 本机：证书链与健康检查
 curl --cacert /etc/lagran/admin/edge-admin-ca.crt \
-  https://10.0.0.21:8082/__lagran/health
-echo | openssl s_client -connect 10.0.0.21:8082 -servername edge-01.internal \
+  https://10.0.0.21:8081/__lagran/health
+echo | openssl s_client -connect 10.0.0.21:8081 -servername edge-01.internal \
   -CAfile /etc/lagran/admin/edge-admin-ca.crt 2>/dev/null \
   | grep "Verify return code"
 # 期望：Verify return code: 0 (ok)
@@ -1677,7 +1677,7 @@ sudo journalctl -u lagran-control -n 20 | grep -i "private CA"
 # 在控制面机器上：模拟一次真实回调（节点令牌从控制台/节点 env 获取）
 curl --cacert /etc/lagran/edge-admin-ca.pem \
   -H "X-Lagran-Agent-Token: $AGENT_TOKEN" \
-  -X POST https://10.0.0.21:8082/__lagran/config/reload
+  -X POST https://10.0.0.21:8081/__lagran/config/reload
 # 期望：{"ok":true,"reloading":true}
 ```
 
@@ -1708,9 +1708,9 @@ openssl x509 -req -in wildcard-edge.csr \
 各节点 `edge.env`：
 
 ```env
-AGENT_URL=https://edge-01.edge.internal:8082
+AGENT_URL=https://edge-01.edge.internal:8081
 # 域名形式的 AGENT_URL 无法被控制面推导成绑定地址，必须显式绑定节点内网 IP
-EDGE_ADMIN_LISTEN=10.0.0.21:8082
+EDGE_ADMIN_LISTEN=10.0.0.21:8081
 EDGE_ADMIN_TLS_CERT=/etc/lagran/admin/wildcard-edge.crt
 EDGE_ADMIN_TLS_KEY=/etc/lagran/admin/wildcard-edge.key
 EDGE_ADMIN_REQUIRE_TLS=true
@@ -1722,12 +1722,12 @@ EDGE_ADMIN_REQUIRE_TLS=true
 ```bash
 # 控制面机器（有内部 DNS）
 curl --cacert /etc/lagran/edge-admin-ca.pem \
-  https://edge-01.edge.internal:8082/__lagran/health
+  https://edge-01.edge.internal:8081/__lagran/health
 
 # 没有 DNS 时临时指定解析
 curl --cacert /etc/lagran/edge-admin-ca.pem \
-  --resolve edge-01.edge.internal:8082:10.0.0.21 \
-  https://edge-01.edge.internal:8082/__lagran/health
+  --resolve edge-01.edge.internal:8081:10.0.0.21 \
+  https://edge-01.edge.internal:8081/__lagran/health
 ```
 
 通配证书的约束：

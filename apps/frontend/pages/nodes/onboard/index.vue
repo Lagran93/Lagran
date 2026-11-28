@@ -143,12 +143,12 @@
               <div v-if="infra.deployment === 'custom'" class="form-grid">
                 <div class="field">
                   <label class="field-label">管理面监听</label>
-                  <input v-model="infra.adminListen" class="input mono" placeholder="10.0.0.21:8082" />
+                  <input v-model="infra.adminListen" class="input mono" placeholder="10.0.0.21:8081" />
                   <span class="field-hint">Edge 以 SocketAddr 解析，必须是 IP:端口，不能写主机名。</span>
                 </div>
                 <div class="field">
                   <label class="field-label">AGENT_URL</label>
-                  <input v-model="infra.agentUrl" class="input mono" placeholder="http://10.0.0.21:8082" />
+                  <input v-model="infra.agentUrl" class="input mono" placeholder="http://10.0.0.21:8081" />
                   <span class="field-hint">必须指向上面的管理面端口，且控制面能访问。</span>
                 </div>
               </div>
