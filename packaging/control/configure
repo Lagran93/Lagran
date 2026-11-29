@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+CONF_DIR=/etc/lagran
+CONF_FILE="$CONF_DIR/control.env"
+TEMPLATE=/usr/share/lagran-control/control.env.template
+STATE_DIR=/var/lib/lagran
+MARKER="$STATE_DIR/.package-setup-complete"
+SYSTEMCTL=${LAGRAN_SYSTEMCTL:-systemctl}
+CURL=${LAGRAN_CURL:-curl}
+FINAL_BIND=${CONTROL_BIND:-0.0.0.0:${CONTROL_PORT:-8080}}
+PORT=${FINAL_BIND##*:}
+
+fail() { printf 'lagran-control package: %s\n' "$*" >&2; exit 1; }
+no_newlines() { [[ "$1" != *$'\n'* && "$1" != *$'\r'* ]]; }
+quote_value() {
+    local value=$1
+    no_newlines "$value" || fail 'configuration values must not contain newlines'
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//$'\t'/\\t}
+    printf '%s' "$value"
+}
+
+if [[ $EUID -ne 0 ]]; then fail 'installation must run as root'; fi
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+    fail "invalid CONTROL_BIND/CONTROL_PORT: $FINAL_BIND"
+fi
+
+ensure_accounts() {
+    getent group lagran >/dev/null || groupadd --system lagran
+    getent group lagran-control >/dev/null || groupadd --system lagran-control
+    if ! id -u lagran-control >/dev/null 2>&1; then
+        useradd --system --gid lagran --home-dir "$STATE_DIR" --shell /usr/sbin/nologin lagran-control
+    fi
+    install -d -o root -g lagran -m 2770 "$STATE_DIR" /var/log/lagran
+    install -d -o root -g root -m 0755 "$CONF_DIR"
+}
+
+write_config() {
+    local bind=$1 allow=$2 captcha=$3 line key value tmp
+    [[ -r "$TEMPLATE" ]] || fail "missing config template: $TEMPLATE"
+    tmp=$(mktemp "$CONF_DIR/control.env.XXXXXX")
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ -z "$line" || "$line" == \#* ]]; then
+            printf '%s\n' "$line" >> "$tmp"
+            continue
+        fi
+        key=${line%%=*}
+        case "$key" in
+            CONTROL_BIND) value=$bind ;;
+            CONTROL_PUBLIC_URL) value=${CONTROL_PUBLIC_URL:-} ;;
+            DATABASE_URL) value=$DATABASE_URL ;;
+            REDIS_URL) value=${REDIS_URL:-} ;;
+            JWT_SECRET) value=$JWT_SECRET ;;
+            AGENT_TOKEN) value=$AGENT_TOKEN ;;
+            WAF_RULEPACK_SECRET) value=$WAF_RULEPACK_SECRET ;;
+            ALLOW_REGISTER) value=$allow ;;
+            CAPTCHA_ENABLED) value=$captcha ;;
+            *) value=${line#*=} ;;
+        esac
+        printf '%s="%s"\n' "$key" "$(quote_value "$value")" >> "$tmp"
+    done < "$TEMPLATE"
+    chown root:lagran-control "$tmp"
+    chmod 0640 "$tmp"
+    mv -f "$tmp" "$CONF_FILE"
+}
+
+service_reload() { "$SYSTEMCTL" daemon-reload; }
+service_close_bootstrap() {
+    write_config "$FINAL_BIND" false true
+    "$SYSTEMCTL" restart lagran-control.service
+}
+
+ensure_accounts
+
+if [[ -f "$MARKER" && -f "$CONF_FILE" ]]; then
+    service_reload
+    "$SYSTEMCTL" enable lagran-control.service
+    "$SYSTEMCTL" restart lagran-control.service
+    exit 0
+fi
+
+DATABASE_URL=${DATABASE_URL:-}
+REDIS_URL=${REDIS_URL:-}
+ADMIN_USER=${ADMIN_USER:-}
+ADMIN_PASS=${ADMIN_PASS:-}
+[[ -n "$DATABASE_URL" ]] || fail 'DATABASE_URL is required on first install'
+[[ "$DATABASE_URL" == postgres://* || "$DATABASE_URL" == postgresql://* ]] || fail 'DATABASE_URL must be a PostgreSQL URL'
+[[ -n "$ADMIN_USER" ]] || fail 'ADMIN_USER is required on first install'
+[[ ${#ADMIN_PASS} -ge 8 && "$ADMIN_PASS" =~ [A-Za-z] && "$ADMIN_PASS" =~ [0-9] ]] || \
+    fail 'ADMIN_PASS must be at least 8 characters and contain a letter and a digit'
+[[ -n "${REDIS_URL:-}" ]] || REDIS_URL=
+
+JWT_SECRET=${JWT_SECRET:-$(openssl rand -hex 32)}
+AGENT_TOKEN=${AGENT_TOKEN:-$(openssl rand -hex 32)}
+WAF_RULEPACK_SECRET=${WAF_RULEPACK_SECRET:-$(openssl rand -hex 32)}
+for secret in "$JWT_SECRET" "$AGENT_TOKEN" "$WAF_RULEPACK_SECRET"; do
+    [[ ${#secret} -ge 32 ]] || fail 'JWT_SECRET, AGENT_TOKEN, and WAF_RULEPACK_SECRET must be at least 32 characters'
+done
+
+ADMIN_EMAIL=$ADMIN_USER
+if [[ "$ADMIN_EMAIL" != *@* ]]; then ADMIN_EMAIL="${ADMIN_EMAIL}@localhost.localdomain"; fi
+ADMIN_NAME=${ADMIN_EMAIL%%@*}
+BOOTSTRAP_BIND="127.0.0.1:$PORT"
+write_config "$BOOTSTRAP_BIND" true false
+service_reload
+"$SYSTEMCTL" enable lagran-control.service
+if ! "$SYSTEMCTL" start lagran-control.service; then
+    service_close_bootstrap
+    fail 'could not start lagran-control; check journalctl -u lagran-control'
+fi
+
+ready=0
+for _ in $(seq 1 180); do
+    if "$CURL" -fsS --connect-timeout 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+
+admin_created=0
+if (( ready )); then
+    email_json=$(quote_value "$ADMIN_EMAIL")
+    pass_json=$(quote_value "$ADMIN_PASS")
+    name_json=$(quote_value "$ADMIN_NAME")
+    payload=$(printf '{"email":"%s","password":"%s","name":"%s"}' "$email_json" "$pass_json" "$name_json")
+    response_file=$(mktemp)
+    code=$("$CURL" -sS --connect-timeout 3 --max-time 20 -o "$response_file" -w '%{http_code}' \
+        -H 'Content-Type: application/json' --data-binary "$payload" "http://127.0.0.1:$PORT/api/v1/auth/register" || true)
+    response=$(cat "$response_file")
+    if [[ "$code" == 409 ]]; then
+        payload=$(printf '{"email":"%s","password":"%s"}' "$email_json" "$pass_json")
+        code=$("$CURL" -sS --connect-timeout 3 --max-time 20 -o "$response_file" -w '%{http_code}' \
+            -H 'Content-Type: application/json' --data-binary "$payload" "http://127.0.0.1:$PORT/api/v1/auth/login" || true)
+        response=$(cat "$response_file")
+    fi
+    rm -f "$response_file"
+    if [[ "$code" == 200 || "$code" == 201 ]] && [[ "$response" =~ \"role\"[[:space:]]*:[[:space:]]*\"admin\" ]]; then
+        admin_created=1
+    fi
+fi
+
+if ! service_close_bootstrap; then
+    fail 'registration is disabled in the config, but the service restart failed; check systemd'
+fi
+unset ADMIN_PASS
+if (( ! admin_created )); then
+    fail 'admin bootstrap failed; registration was disabled and the service is bound to CONTROL_BIND. Check the database, credentials, and journalctl -u lagran-control'
+fi
+install -o root -g root -m 0600 /dev/null "$MARKER"
+printf 'Lagran Control is ready at http://<server-ip>:%s (admin: %s)\n' "$PORT" "$ADMIN_EMAIL"

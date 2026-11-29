@@ -96,6 +96,25 @@ curl -fsSL https://raw.githubusercontent.com/Lagran93/Lagran/main/install.sh \
   | sudo env LAGRAN_REPO=Lagran93/Lagran bash -s -- frontend --with-caddy
 ```
 
+### Debian / RPM 包
+
+GitHub Release 同时提供 `lagran-control_<version>_amd64.deb` 和 `lagran-control-<version>*.rpm`。首次安装时必须提供 PostgreSQL URL 和管理员凭据；Redis 可留空：
+
+```bash
+sudo env \
+  DATABASE_URL='postgres://lagran:密码@db.example.com:5432/lagran?sslmode=require' \
+  REDIS_URL='redis://:密码@redis.example.com:6379/0' \
+  ADMIN_USER='admin@example.com' ADMIN_PASS='强密码至少8位且含数字' \
+  apt install ./lagran-control_<version>_amd64.deb
+
+sudo env \
+  DATABASE_URL='postgres://lagran:密码@db.example.com:5432/lagran?sslmode=require' \
+  REDIS_URL='' ADMIN_USER='admin@example.com' ADMIN_PASS='强密码至少8位且含数字' \
+  yum install ./lagran-control-<version>*.rpm
+```
+
+`ADMIN_USER` 可直接传用户名（包会补成 `@localhost.localdomain`），也可传邮箱；密码至少 8 位且同时含字母和数字。安装钩子会运行数据库迁移、创建或验证首个管理员，使用 `openssl rand -hex 32` 生成 JWT、Agent 和 WAF signing secret，并写入权限为 `0640` 的 `/etc/lagran/control.env`。bootstrap 仅绑定 loopback；完成后关闭注册并监听 `0.0.0.0:8080`，可通过 `http://<服务器IP>:8080` 访问。数据库须已创建且可连接，外部防火墙需允许所选端口。升级保留现有配置；卸载保留配置和数据。
+
 默认路径：
 
 ```text
@@ -348,7 +367,7 @@ bash tests/integration/dns.sh
 tests/integration/
 ```
 
-CI 在 push/PR 时执行 Rust 测试、前端静态构建，并产出 musl 静态二进制 Release bundle。发布 GitHub Release 需要推送版本 Tag：
+CI 在 push/PR 时执行 Rust 测试、前端静态构建、control deb/rpm 包构建，并产出 musl 静态二进制 Release bundle。发布 GitHub Release 需要推送版本 Tag：
 
 ```bash
 git tag v0.1.0

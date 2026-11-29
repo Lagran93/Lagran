@@ -1,0 +1,23 @@
+[Unit]
+Description=Lagran Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lagran-control
+Group=lagran
+EnvironmentFile=/etc/lagran/control.env
+WorkingDirectory=/var/lib/lagran
+ExecStart=/usr/bin/lagran-control serve
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/lagran /var/log/lagran
+
+[Install]
+WantedBy=multi-user.target

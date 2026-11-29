@@ -1,0 +1,9 @@
+Package: lagran-control
+Version: @VERSION@
+Section: web
+Priority: optional
+Architecture: amd64
+Depends: systemd, openssl, curl, ca-certificates, passwd
+Maintainer: Lagran Team <maintainers@lagran.dev>
+Homepage: https://github.com/Lagran93/Lagran
+Description: Lagran CDN control plane with embedded web console

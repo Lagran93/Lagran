@@ -145,6 +145,13 @@ jobs:
             echo "error: release tag must look like v1.2.3 (got ${TAG})" >&2
             exit 1
           fi
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          mkdir -p dist/lagran-control-packages
+          ./packaging/build-packages.sh "${TAG}" \
+            dist/lagran-binaries/lagran-control dist/lagran-control-packages
+          sha256sum dist/lagran-control-packages/*.deb dist/lagran-control-packages/*.rpm \
+            > dist/lagran-control-packages/SHA256SUMS
           mkdir -p stage/bin stage/web
           cp dist/lagran-binaries/lagran-control stage/bin/
           cp dist/lagran-binaries/lagran-edge stage/bin/
@@ -171,6 +178,12 @@ jobs:
           path: |
             lagran-cdn-*.tar.gz
             SHA256SUMS
+      - name: Upload Debian and RPM packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: lagran-control-packages
+          if-no-files-found: error
+          path: dist/lagran-control-packages/*
 
   # Publishing is intentionally tag-only (or a manual dispatch with a tag).
   # A plain branch push must not create an unreviewed GitHub Release.
@@ -186,8 +199,16 @@ jobs:
         with:
           name: lagran-release-bundle
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: lagran-control-packages
+          path: dist/packages
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag }}
-          files: dist/*
+          files: |
+            dist/*
+            dist/packages/*.deb
+            dist/packages/*.rpm
+            dist/packages/SHA256SUMS
           generate_release_notes: true
