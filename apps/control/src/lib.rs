@@ -14,3 +14,5 @@ pub mod utils;
 pub mod waf_rulepack;
 pub mod waf_rulesets;
 pub mod version;
+
+pub mod web;

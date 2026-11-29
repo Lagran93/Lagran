@@ -1,4 +1,52 @@
-use std::process::Command;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn collect_frontend_files(root: &Path, current: &Path, files: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(current).unwrap_or_else(|error| {
+        panic!(
+            "cannot read frontend assets at {}: {error}",
+            current.display()
+        )
+    });
+    for entry in entries {
+        let path = entry.expect("cannot read frontend asset entry").path();
+        if path.is_dir() {
+            collect_frontend_files(root, &path, files);
+        } else if path.is_file() {
+            files.push(path.strip_prefix(root).unwrap().to_path_buf());
+        }
+    }
+}
+
+fn generate_frontend_assets() {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let frontend = manifest.join("../frontend/.output/public");
+    println!("cargo:rerun-if-changed={}", frontend.display());
+    if !frontend.is_dir() {
+        panic!("frontend assets not found at {}. Build them first with `cd apps/frontend && npm ci && npm run generate`", frontend.display());
+    }
+    let mut files = Vec::new();
+    collect_frontend_files(&frontend, &frontend, &mut files);
+    files.sort();
+    if files.is_empty() {
+        panic!("frontend asset directory is empty: {}", frontend.display());
+    }
+    let mut generated = String::from("pub static ASSETS: &[(&str, &[u8])] = &[\n");
+    for file in files {
+        let key = file.to_string_lossy().replace('\\', "/");
+        let source = frontend.join(&file);
+        generated.push_str(&format!(
+            "    ({key:?}, include_bytes!({source:?}) as &[u8]),\n",
+            source = source
+        ));
+    }
+    generated.push_str("];\n");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("frontend_assets.rs");
+    fs::write(out, generated).expect("cannot write embedded frontend asset index");
+}
 
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git").args(args).output().ok()?;
@@ -77,4 +125,6 @@ fn main() {
 
     println!("cargo:rustc-env=LAGRAN_GIT_HASH={hash}");
     println!("cargo:rustc-env=LAGRAN_BUILD_VERSION={version}+{hash}");
+
+    generate_frontend_assets();
 }

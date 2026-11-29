@@ -33,13 +33,12 @@ pub mod waf;
 use crate::state::AppState;
 use axum::{
     body::Body,
-    http::{Request, StatusCode},
+    http::Request,
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{delete, get, post, put},
-    Json, Router,
+    Router,
 };
-use serde_json::json;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::compression::CompressionLayer;
 use tower_http::decompression::RequestDecompressionLayer;
@@ -274,9 +273,10 @@ pub fn create_router(state: AppState) -> Router {
                 .route("/cc/bans/manual", post(cc::create_manual))
                 .route("/cc/bans/unban", post(cc::unban_manual))
                 .route("/cc/stats", get(cc::stats))
-                .route("/cc/bans/:domain/:ip", delete(cc::remove)),
+                .route("/cc/bans/:domain/:ip", delete(cc::remove))
+                .fallback(crate::web::api_not_found),
         )
-        .fallback(not_found)
+        .fallback(crate::web::serve)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::middleware::permission::require_permission,
@@ -369,21 +369,6 @@ async fn trace_http_request(request: Request<Body>, next: Next) -> Response {
         "http request completed"
     );
     response
-}
-
-async fn not_found(req: Request<Body>) -> Response {
-    let method = req.method().clone();
-    let uri = req.uri().clone();
-    tracing::warn!(%method, %uri, "no route matched");
-    (
-        StatusCode::NOT_FOUND,
-        Json(json!({
-            "error": "not found",
-            "method": method.as_str(),
-            "path": uri.path(),
-        })),
-    )
-        .into_response()
 }
 
 #[cfg(test)]
