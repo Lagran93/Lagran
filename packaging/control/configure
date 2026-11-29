@@ -37,6 +37,67 @@ ensure_accounts() {
     install -d -o root -g root -m 0755 "$CONF_DIR"
 }
 
+systemctl_unit_exists() {
+    local unit=$1 dir
+    for dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+        [[ -e "$dir/$unit" ]] && return 0
+    done
+    return 1
+}
+
+ensure_services() {
+    if command -v postgresql-setup >/dev/null 2>&1 && [[ ! -s /var/lib/pgsql/data/PG_VERSION ]]; then
+        postgresql-setup --initdb
+    fi
+    "$SYSTEMCTL" enable --now postgresql.service
+
+    local redis_unit
+    for redis_unit in redis-server.service redis.service; do
+        if systemctl_unit_exists "$redis_unit"; then
+            "$SYSTEMCTL" enable --now "$redis_unit"
+            break
+        fi
+    done
+    [[ -n "${redis_unit:-}" ]] && systemctl_unit_exists "$redis_unit" || fail 'Redis service unit not found'
+
+    local ready=0
+    for _ in $(seq 1 60); do
+        if runuser -u postgres -- psql -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    (( ready )) || fail 'PostgreSQL did not become ready; check systemctl status postgresql'
+}
+
+create_local_database() {
+    local db_password=$1 hba tmp
+    if runuser -u postgres -- psql -d postgres -Atqc "SELECT 1 FROM pg_roles WHERE rolname='lagran'" | grep -q 1; then
+        runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d postgres \
+            -c "ALTER ROLE lagran WITH LOGIN PASSWORD '$db_password'" >/dev/null
+    else
+        runuser -u postgres -- psql -v ON_ERROR_STOP=1 -d postgres \
+            -c "CREATE ROLE lagran LOGIN PASSWORD '$db_password'" >/dev/null
+    fi
+    if ! runuser -u postgres -- psql -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname='lagran'" | grep -q 1; then
+        runuser -u postgres -- createdb -O lagran lagran
+    fi
+
+    hba=$(runuser -u postgres -- psql -d postgres -Atqc 'SHOW hba_file')
+    [[ -f "$hba" ]] || fail "PostgreSQL HBA file not found: $hba"
+    if ! grep -q '^host lagran lagran 127\.0\.0\.1/32 md5$' "$hba"; then
+        [[ -e "${hba}.lagran-backup" ]] || cp -a "$hba" "${hba}.lagran-backup"
+        tmp=$(mktemp "${hba}.XXXXXX")
+        printf 'host lagran lagran 127.0.0.1/32 md5\n' > "$tmp"
+        cat "$hba" >> "$tmp"
+        chown --reference="$hba" "$tmp"
+        chmod --reference="$hba" "$tmp"
+        mv -f "$tmp" "$hba"
+        "$SYSTEMCTL" restart postgresql.service
+    fi
+}
+
 write_config() {
     local bind=$1 allow=$2 captcha=$3 line key value tmp
     [[ -r "$TEMPLATE" ]] || fail "missing config template: $TEMPLATE"
@@ -55,6 +116,7 @@ write_config() {
             JWT_SECRET) value=$JWT_SECRET ;;
             AGENT_TOKEN) value=$AGENT_TOKEN ;;
             WAF_RULEPACK_SECRET) value=$WAF_RULEPACK_SECRET ;;
+            LAGRAN_UPDATE_REPO) value=${LAGRAN_UPDATE_REPO:-Lagran93/Lagran} ;;
             ALLOW_REGISTER) value=$allow ;;
             CAPTCHA_ENABLED) value=$captcha ;;
             *) value=${line#*=} ;;
@@ -66,6 +128,46 @@ write_config() {
     mv -f "$tmp" "$CONF_FILE"
 }
 
+install_update_helper() {
+    local repo=${LAGRAN_UPDATE_REPO:-}
+    local tmp key value
+    if [[ -z "$repo" && -r /etc/lagran/update.env ]]; then
+        repo=$(sed -n 's/^LAGRAN_UPDATE_REPO=//p' /etc/lagran/update.env | tail -n 1)
+    fi
+    repo=${repo:-Lagran93/Lagran}
+    [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'LAGRAN_UPDATE_REPO must be owner/repository'
+    [[ -x /usr/bin/lagran-update ]] || fail 'missing packaged /usr/bin/lagran-update'
+    install -d -o root -g root -m 0755 /etc/lagran
+    tmp=$(mktemp /etc/lagran/update.env.XXXXXX)
+    cat > "$tmp" <<EOF
+LAGRAN_PREFIX=/usr
+LAGRAN_DATA_DIR=/var/lib/lagran
+LAGRAN_UPDATE_REPO=$repo
+LAGRAN_UPDATE_REQUEST_PATH=/var/lib/lagran/update.request
+LAGRAN_UPDATE_STATUS_PATH=/var/lib/lagran/update.status
+LAGRAN_UPDATE_BINARIES=lagran-control
+EOF
+    chown root:root "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" /etc/lagran/update.env
+    if [[ -f "$CONF_FILE" ]]; then
+        for key in LAGRAN_UPDATE_HELPER LAGRAN_UPDATE_REPO LAGRAN_UPDATE_REQUEST_PATH LAGRAN_UPDATE_STATUS_PATH; do
+            case "$key" in
+                LAGRAN_UPDATE_HELPER) value=/usr/bin/lagran-update ;;
+                LAGRAN_UPDATE_REPO) value=$repo ;;
+                LAGRAN_UPDATE_REQUEST_PATH) value=/var/lib/lagran/update.request ;;
+                LAGRAN_UPDATE_STATUS_PATH) value=/var/lib/lagran/update.status ;;
+            esac
+            sed -i "/^${key}=/d" "$CONF_FILE"
+            printf '%s="%s"\n' "$key" "$value" >> "$CONF_FILE"
+        done
+        chown root:lagran-control "$CONF_FILE"
+        chmod 0640 "$CONF_FILE"
+    fi
+    "$SYSTEMCTL" daemon-reload
+    "$SYSTEMCTL" enable --now lagran-update.path
+}
+
 service_reload() { "$SYSTEMCTL" daemon-reload; }
 service_close_bootstrap() {
     write_config "$FINAL_BIND" false true
@@ -75,23 +177,20 @@ service_close_bootstrap() {
 ensure_accounts
 
 if [[ -f "$MARKER" && -f "$CONF_FILE" ]]; then
+    install_update_helper
     service_reload
     "$SYSTEMCTL" enable lagran-control.service
     "$SYSTEMCTL" restart lagran-control.service
     exit 0
 fi
 
-DATABASE_URL=${DATABASE_URL:-}
-REDIS_URL=${REDIS_URL:-}
-ADMIN_USER=${ADMIN_USER:-}
-ADMIN_PASS=${ADMIN_PASS:-}
-[[ -n "$DATABASE_URL" ]] || fail 'DATABASE_URL is required on first install'
-[[ "$DATABASE_URL" == postgres://* || "$DATABASE_URL" == postgresql://* ]] || fail 'DATABASE_URL must be a PostgreSQL URL'
-[[ -n "$ADMIN_USER" ]] || fail 'ADMIN_USER is required on first install'
-[[ ${#ADMIN_PASS} -ge 8 && "$ADMIN_PASS" =~ [A-Za-z] && "$ADMIN_PASS" =~ [0-9] ]] || \
-    fail 'ADMIN_PASS must be at least 8 characters and contain a letter and a digit'
-[[ -n "${REDIS_URL:-}" ]] || REDIS_URL=
-
+ensure_services
+PG_PASSWORD=$(openssl rand -hex 32)
+create_local_database "$PG_PASSWORD"
+DATABASE_URL="postgres://lagran:${PG_PASSWORD}@127.0.0.1:5432/lagran"
+REDIS_URL="redis://127.0.0.1:6379/0"
+ADMIN_USER=admin@lagrancdn.com
+ADMIN_PASS="Lgrn-$(openssl rand -hex 20)Z9"
 JWT_SECRET=${JWT_SECRET:-$(openssl rand -hex 32)}
 AGENT_TOKEN=${AGENT_TOKEN:-$(openssl rand -hex 32)}
 WAF_RULEPACK_SECRET=${WAF_RULEPACK_SECRET:-$(openssl rand -hex 32)}
@@ -100,8 +199,8 @@ for secret in "$JWT_SECRET" "$AGENT_TOKEN" "$WAF_RULEPACK_SECRET"; do
 done
 
 ADMIN_EMAIL=$ADMIN_USER
-if [[ "$ADMIN_EMAIL" != *@* ]]; then ADMIN_EMAIL="${ADMIN_EMAIL}@localhost.localdomain"; fi
-ADMIN_NAME=${ADMIN_EMAIL%%@*}
+ADMIN_NAME=Lagran Administrator
+install_update_helper
 BOOTSTRAP_BIND="127.0.0.1:$PORT"
 write_config "$BOOTSTRAP_BIND" true false
 service_reload
@@ -145,9 +244,24 @@ fi
 if ! service_close_bootstrap; then
     fail 'registration is disabled in the config, but the service restart failed; check systemd'
 fi
-unset ADMIN_PASS
 if (( ! admin_created )); then
+    unset ADMIN_PASS PG_PASSWORD
     fail 'admin bootstrap failed; registration was disabled and the service is bound to CONTROL_BIND. Check the database, credentials, and journalctl -u lagran-control'
 fi
 install -o root -g root -m 0600 /dev/null "$MARKER"
-printf 'Lagran Control is ready at http://<server-ip>:%s (admin: %s)\n' "$PORT" "$ADMIN_EMAIL"
+local_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+if [[ -n "${CONTROL_PUBLIC_URL:-}" ]]; then
+    control_url=${CONTROL_PUBLIC_URL%/}
+elif [[ -n "$local_ip" ]]; then
+    control_url="http://${local_ip}:${PORT}"
+else
+    control_url="http://<server-ip>:${PORT}"
+fi
+printf '\nLagran Control installation complete\n'
+printf '  Control URL : %s\n' "$control_url"
+printf '  Admin user  : %s\n' "$ADMIN_EMAIL"
+printf '  Admin pass  : %s\n' "$ADMIN_PASS"
+printf '  Database    : local PostgreSQL (database lagran)\n'
+printf '  Redis       : local Redis (127.0.0.1:6379)\n'
+printf '  Save this password now; it is not shown again.\n\n'
+unset ADMIN_PASS PG_PASSWORD

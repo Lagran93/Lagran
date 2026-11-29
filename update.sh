@@ -12,6 +12,7 @@ REPO="${LAGRAN_UPDATE_REPO:-Lagran93/Lagran}"
 REQUEST="${LAGRAN_UPDATE_REQUEST_PATH:-/var/lib/lagran/update.request}"
 STATUS="${LAGRAN_UPDATE_STATUS_PATH:-/var/lib/lagran/update.status}"
 DATA_DIR="${LAGRAN_DATA_DIR:-/var/lib/lagran}"
+UPDATE_BINARIES="${LAGRAN_UPDATE_BINARIES:-lagran-control lagran-edge lagran-dns}"
 WORK=""
 
 # update.env is written by install.sh and may override the defaults above.
@@ -24,6 +25,7 @@ DATA_DIR="${LAGRAN_DATA_DIR:-$DATA_DIR}"
 REPO="${LAGRAN_UPDATE_REPO:-$REPO}"
 REQUEST="${LAGRAN_UPDATE_REQUEST_PATH:-$REQUEST}"
 STATUS="${LAGRAN_UPDATE_STATUS_PATH:-$STATUS}"
+UPDATE_BINARIES="${LAGRAN_UPDATE_BINARIES:-$UPDATE_BINARIES}"
 
 cleanup() {
   if [[ -n "${WORK:-}" ]]; then rm -rf "${WORK}"; fi
@@ -132,7 +134,7 @@ fi
 
 BACKUP="${DATA_DIR}/update-backup/${TAG}-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "${BACKUP}/bin"
-for bin in lagran-control lagran-edge lagran-dns; do
+for bin in ${UPDATE_BINARIES}; do
   if [[ -f "${PREFIX}/bin/${bin}" ]]; then
     cp -a "${PREFIX}/bin/${bin}" "${BACKUP}/bin/"
   fi
@@ -143,7 +145,7 @@ fi
 status "running" "${TAG}" "backup saved to ${BACKUP}"
 
 status "running" "${TAG}" "installing binaries"
-for bin in lagran-control lagran-edge lagran-dns; do
+for bin in ${UPDATE_BINARIES}; do
   src="$(find "${STAGE_ROOT}" -maxdepth 3 -type f -name "${bin}" -print -quit 2>/dev/null || true)"
   [[ -n "${src}" ]] || continue
   tmp="${PREFIX}/bin/.${bin}.new"

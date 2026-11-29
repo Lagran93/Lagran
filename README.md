@@ -98,24 +98,16 @@ curl -fsSL https://raw.githubusercontent.com/Lagran93/Lagran/main/install.sh \
 
 ### Debian / RPM 包
 
-GitHub Release 同时提供 `lagran-control_<version>_amd64.deb` 和 `lagran-control-<version>*.rpm`。首次安装时必须提供 PostgreSQL URL 和管理员凭据；Redis 可留空：
+GitHub Release 同时提供 `lagran-control_<version>_amd64.deb` 和 `lagran-control-<version>*.rpm`。包管理器会自动安装 PostgreSQL 与 Redis；首次安装会初始化本机数据库、启动服务、创建管理员并生成随机密码，无需传入环境变量：
 
 ```bash
-sudo env \
-  DATABASE_URL='postgres://lagran:密码@db.example.com:5432/lagran?sslmode=require' \
-  REDIS_URL='redis://:密码@redis.example.com:6379/0' \
-  ADMIN_USER='admin@example.com' ADMIN_PASS='强密码至少8位且含数字' \
-  apt install ./lagran-control_<version>_amd64.deb
-
-sudo env \
-  DATABASE_URL='postgres://lagran:密码@db.example.com:5432/lagran?sslmode=require' \
-  REDIS_URL='' ADMIN_USER='admin@example.com' ADMIN_PASS='强密码至少8位且含数字' \
-  yum install ./lagran-control-<version>*.rpm
+sudo apt install ./lagran-control_<version>_amd64.deb
+sudo dnf install ./lagran-control-<version>*.rpm
+# 旧版 RHEL/CentOS 可使用 yum install
 ```
 
-`ADMIN_USER` 可直接传用户名（包会补成 `@localhost.localdomain`），也可传邮箱；密码至少 8 位且同时含字母和数字。安装钩子会运行数据库迁移、创建或验证首个管理员，使用 `openssl rand -hex 32` 生成 JWT、Agent 和 WAF signing secret，并写入权限为 `0640` 的 `/etc/lagran/control.env`。bootstrap 仅绑定 loopback；完成后关闭注册并监听 `0.0.0.0:8080`，可通过 `http://<服务器IP>:8080` 访问。数据库须已创建且可连接，外部防火墙需允许所选端口。升级保留现有配置；卸载保留配置和数据。
-
-默认路径：
+安装结束时终端会显示控制台 URL、管理员用户名 `admin@lagrancdn.com` 和随机密码。请立即保存密码；安装器不会再次显示。Control 默认监听 `0.0.0.0:8080`，访问 `http://<服务器IP>:8080`；外部防火墙需允许该端口。PostgreSQL 和 Redis 仅使用本机服务。升级保留已有配置和管理员凭据；卸载保留配置和数据。
+脚本安装默认路径：
 
 ```text
 /opt/lagran/bin       二进制
@@ -124,6 +116,7 @@ sudo env \
 /var/lib/lagran       缓存、证书、运行数据
 ```
 
+DEB/RPM 将 control 和更新助手安装到 `/usr/bin`，systemd 配置位于发行版标准 unit 目录。
 查看全部参数：
 
 ```bash

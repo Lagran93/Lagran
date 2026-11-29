@@ -1,0 +1,10 @@
+[Unit]
+Description=Lagran CDN privileged updater
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/lagran/update.env
+ExecStart=/usr/bin/lagran-update
+TimeoutStartSec=600
