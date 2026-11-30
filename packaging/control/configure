@@ -20,8 +20,21 @@ REDIS_PORT=6379
 SYSTEMCTL=${LAGRAN_SYSTEMCTL:-systemctl}
 CURL=${LAGRAN_CURL:-curl}
 
-FINAL_BIND=${CONTROL_BIND:-0.0.0.0:${CONTROL_PORT:-8080}}
-PORT=${FINAL_BIND##*:}
+# 记录用户是否显式指定了 control 监听（BIND 或 PORT 任一），
+# 未显式指定时，preflight 阶段从 8080 起自动找空闲端口。
+CONTROL_BIND_EXPLICIT=0
+if [[ -n "${CONTROL_BIND:-}" || -n "${CONTROL_PORT:-}" ]]; then
+    CONTROL_BIND_EXPLICIT=1
+fi
+
+if [[ "$CONTROL_BIND_EXPLICIT" -eq 1 ]]; then
+    FINAL_BIND=${CONTROL_BIND:-0.0.0.0:${CONTROL_PORT}}
+    PORT=${FINAL_BIND##*:}
+else
+    # 占位：preflight_standard_ports 会在首次安装时确定并回填
+    FINAL_BIND=""
+    PORT=""
+fi
 
 fail() { printf 'lagran-control package: %s\n' "$*" >&2; exit 1; }
 no_newlines() { [[ "$1" != *$'\n'* && "$1" != *$'\r'* ]]; }
@@ -35,11 +48,13 @@ quote_value() {
 }
 
 if [[ $EUID -ne 0 ]]; then fail 'installation must run as root'; fi
-if [[ "$FINAL_BIND" != *:* ]]; then
-    fail "CONTROL_BIND/CONTROL_PORT must be host:port (e.g. 127.0.0.1:8080), got: $FINAL_BIND"
-fi
-if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
-    fail "invalid CONTROL_BIND/CONTROL_PORT: $FINAL_BIND"
+if [[ "$CONTROL_BIND_EXPLICIT" -eq 1 ]]; then
+    if [[ "$FINAL_BIND" != *:* ]]; then
+        fail "CONTROL_BIND/CONTROL_PORT must be host:port (e.g. 127.0.0.1:8080), got: $FINAL_BIND"
+    fi
+    if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+        fail "invalid CONTROL_BIND/CONTROL_PORT: $FINAL_BIND"
+    fi
 fi
 
 ensure_accounts() {
@@ -103,6 +118,18 @@ show_port_diagnostics() {
     else
         printf '  ss is unavailable; install iproute2/iproute for port diagnostics.\n' >&2
     fi
+}
+
+# ---------------------------------------------------------------------------
+# Control bind 端口辅助
+# ---------------------------------------------------------------------------
+find_free_control_port() {
+    local port=${1:-8080}
+    while port_listener "$port"; do
+        port=$((port + 1))
+        (( port <= 8280 )) || return 1
+    done
+    printf '%s' "$port"
 }
 
 # ---------------------------------------------------------------------------
@@ -238,7 +265,26 @@ local_redis_ping() {
 # preflight：在首次安装时选择实际端口
 # ---------------------------------------------------------------------------
 preflight_standard_ports() {
-    local local_port local_redis_port new_port new_redis_port
+    local local_port local_redis_port new_port new_redis_port control_port
+
+    # --- Control bind ---
+    if [[ "$CONTROL_BIND_EXPLICIT" -eq 0 ]]; then
+        control_port=$(find_free_control_port 8080) || \
+            fail "no free control port in 8080-8280; set CONTROL_BIND or CONTROL_PORT"
+        FINAL_BIND="0.0.0.0:${control_port}"
+        PORT=$control_port
+        if [[ "$control_port" == "8080" ]]; then
+            printf 'No explicit CONTROL_BIND/CONTROL_PORT; will use port 8080\n' >&2
+        else
+            printf 'Port 8080 is held by another process; will use port %s for the control plane\n' "$control_port" >&2
+        fi
+    else
+        if port_listener "$PORT"; then
+            printf 'warning: explicit control port %s is currently in use; the service may fail to bind\n' "$PORT" >&2
+        else
+            printf 'Using control port %s from CONTROL_BIND/CONTROL_PORT\n' "$PORT" >&2
+        fi
+    fi
 
     # --- PostgreSQL ---
     if local_port=$(local_pg_cluster_port); then
