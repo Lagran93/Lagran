@@ -5,7 +5,37 @@ Summary:        Lagran CDN control plane with embedded web console
 License:        AGPL-3.0-only
 URL:            https://github.com/Lagran93/Lagran
 BuildArch:      x86_64
-Requires:       systemd, openssl, curl, ca-certificates, shadow-utils, gawk, postgresql, postgresql-server, redis, iproute
+
+# 依赖按发行版分支写。历史上有两处问题：
+#
+#   * 无条件依赖 `redis`：Fedora 41 起该名字的包已经被 valkey 取代，仓库里根本
+#     没有 `redis`，dnf 会直接报 “nothing provides redis” 而装不上，连 %post
+#     都跑不到。
+#   * 无条件依赖 `passwd`：这是 Debian 的包名，RHEL 系里 useradd/groupadd 由
+#     shadow-utils 提供，并没有独立的 passwd 包。
+#
+# RHEL/Fedora 的实际情况：
+#   - Fedora >= 41、RHEL >= 10：valkey（valkey-compat-redis 额外提供 redis-cli）
+#   - Fedora <= 40、RHEL 8/9：redis
+%if 0%{?fedora} >= 41 || 0%{?rhel} >= 10
+Requires:       valkey
+%else
+Requires:       redis
+%endif
+
+Requires:       systemd
+Requires:       openssl
+Requires:       curl
+Requires:       ca-certificates
+Requires:       shadow-utils
+Requires:       gawk
+Requires:       postgresql
+Requires:       postgresql-server
+Requires:       iproute
+
+# valkey 包本身不提供 redis-cli；configure 已能回退到 valkey-cli，因此这里只做
+# 弱依赖，避免在不需要 redis-cli 的环境上强行拉包。
+Recommends:     %{?fedora:valkey-compat-redis}%{!?fedora:redis}
 
 %description
 Lagran CDN control plane and its embedded web console.
@@ -32,11 +62,16 @@ if id -u lagran-control >/dev/null 2>&1; then
         usermod --gid lagran-control lagran-control
     fi
 else
-    useradd --system --gid lagran-control --home-dir /var/lib/lagran --shell /sbin/nologin lagran-control
+    # nologin 在 RHEL/Fedora 上可能位于 /sbin 或 /usr/sbin。
+    nologin=/sbin/nologin
+    [ -x /usr/sbin/nologin ] && nologin=/usr/sbin/nologin
+    useradd --system --gid lagran-control --home-dir /var/lib/lagran --shell "$nologin" lagran-control
 fi
 id -nG lagran-control | tr ' ' '\n' | grep -qx lagran || usermod -aG lagran lagran-control
 
 %post
+# 包刚装完时 postgresql-server 的 unit 是新的，postgresql-setup 会因为没有
+# daemon-reload 而拒绝 initdb。configure 内部会先 reload 再初始化。
 /usr/lib/lagran-control/configure > /var/cache/lagran-install-info.txt 2>&1 || :
 
 %preun

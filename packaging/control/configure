@@ -20,6 +20,109 @@ REDIS_PORT=6379
 SYSTEMCTL=${LAGRAN_SYSTEMCTL:-systemctl}
 CURL=${LAGRAN_CURL:-curl}
 
+# ---------------------------------------------------------------------------
+# 发行版兼容层
+#
+# 这个脚本必须同时跑在 Debian/Ubuntu 系与 RHEL/Fedora 系上，而两者在下面几件
+# 事上的做法完全不同：
+#
+#   * PostgreSQL 的“本地集群”如何枚举：Debian 有 pg_lsclusters，RHEL 系没有，
+#     只有单一 PGDATA（/var/lib/pgsql/data）和 postgresql-setup。
+#   * Redis 还是 Valkey：Fedora 从 41 起用 valkey 取代 redis，且只安装 valkey
+#     时不会提供 redis-cli；RHEL 9/10 仍提供 redis。
+#   * 包管理器：apt / dnf / yum / zypper / apk。
+#
+# 之前的实现把 Debian 的假设写死了（靠 pg_lsclusters 判断“本地集群”，用
+# `redis-cli` 探测 Valkey），在 Fedora 上就会误判：把已在 5432 监听的本地
+# PostgreSQL 当成“外部 docker 进程”而迁移端口，以及把健康的 Valkey 判成“没有
+# 应答”。这里把这些假设集中到探测函数里，缺失的工具一律降级而不是致命失败。
+# ---------------------------------------------------------------------------
+
+# 包管理器探测：只用于给出可操作的建议，不自动安装任何东西。
+PKG_MANAGER=""
+detect_pkg_manager() {
+    local candidate
+    for candidate in apt-get dnf yum zypper apk; do
+        command -v "$candidate" >/dev/null 2>&1 && { PKG_MANAGER=$candidate; return 0; }
+    done
+    return 1
+}
+
+# 按包管理器给出安装命令提示，用于失败信息里告诉用户下一步怎么做。
+pkg_install_hint() {
+    local pkgs=("$@")
+    [[ -n "$PKG_MANAGER" ]] || detect_pkg_manager || { printf 'install: %s' "${pkgs[*]}"; return 0; }
+    case "$PKG_MANAGER" in
+        apt-get) printf 'apt-get install -y %s' "${pkgs[*]}" ;;
+        dnf)     printf 'dnf install -y %s' "${pkgs[*]}" ;;
+        yum)     printf 'yum install -y %s' "${pkgs[*]}" ;;
+        zypper)  printf 'zypper install -y %s' "${pkgs[*]}" ;;
+        apk)     printf 'apk add %s' "${pkgs[*]}" ;;
+        *)       printf 'install: %s' "${pkgs[*]}" ;;
+    esac
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# awk：每个发行版都装了某种实现，但名字不一定是 awk。之前直接调用 awk 在
+# 精简镜像里会因为缺 gawk 而整段配置写入失败。
+AWK_BIN=""
+awk_bin() {
+    if [[ -n "$AWK_BIN" ]]; then printf '%s' "$AWK_BIN"; return 0; fi
+    local candidate
+    for candidate in awk gawk mawk nawk; do
+        if have "$candidate"; then
+            AWK_BIN=$candidate; printf '%s' "$AWK_BIN"; return 0
+        fi
+    done
+    if have busybox; then
+        AWK_BIN="busybox awk"; printf '%s' "$AWK_BIN"; return 0
+    fi
+    return 1
+}
+
+# systemd 是否真的作为 init 在跑：容器、WSL、chroot 里 systemctl 存在但不可用。
+systemd_running() {
+    [[ -d /run/systemd/system ]] && return 0
+    return 1
+}
+
+# 供 configure 自己调用：systemd 不可用时不让脚本因为 unit 操作而失败。
+systemctl_do() {
+    local action=$1; shift
+    if systemd_running && have systemctl; then
+        "$SYSTEMCTL" "$action" "$@" >/dev/null 2>&1
+        return $?
+    fi
+    return 0
+}
+
+# ---- Redis / Valkey 客户端兼容 ----
+# Fedora 只装 valkey 时没有 redis-cli；RHEL 只装 redis 时没有 valkey-cli。
+REDIS_CLI_BIN=""
+redis_cli_bin() {
+    if [[ -n "$REDIS_CLI_BIN" ]]; then printf '%s' "$REDIS_CLI_BIN"; return 0; fi
+    local candidate
+    for candidate in redis-cli valkey-cli; do
+        if have "$candidate"; then
+            REDIS_CLI_BIN=$candidate; printf '%s' "$REDIS_CLI_BIN"; return 0
+        fi
+    done
+    return 1
+}
+
+REDIS_SERVER_BIN=""
+redis_server_bin() {
+    if [[ -n "$REDIS_SERVER_BIN" ]]; then printf '%s' "$REDIS_SERVER_BIN"; return 0; fi
+    local candidate
+    for candidate in redis-server valkey-server; do
+        if have "$candidate"; then
+            REDIS_SERVER_BIN=$candidate; printf '%s' "$REDIS_SERVER_BIN"; return 0
+        fi
+    done
+    return 1
+}
+
 # 记录用户是否显式指定了 control 监听（BIND 或 PORT 任一），
 # 未显式指定时，preflight 阶段从 8080 起自动找空闲端口。
 CONTROL_BIND_EXPLICIT=0
@@ -138,7 +241,9 @@ find_free_control_port() {
 port_served_by_local_pg() {
     local port=$1
     command -v ss >/dev/null 2>&1 || return 1
-    ss -H -ltnp "sport = :$port" 2>/dev/null | grep -qE 'users:\(\("postgres"'
+    # 进程名在不同发行版/包装下可能是 postgres 或 postmaster；ss 的输出格式
+    # 也随 iproute2 版本略有差异，因此两种名字都匹配。
+    ss -H -ltnp "sport = :$port" 2>/dev/null | grep -qE 'users:\(\("(postgres|postmaster)"'
 }
 
 find_free_pg_port() {
@@ -150,20 +255,59 @@ find_free_pg_port() {
     printf '%s' "$port"
 }
 
+# 打印本地 PostgreSQL 实际配置的端口。
+#
+# 两条完全不同的路径：
+#   * Debian/Ubuntu：pg_lsclusters 枚举所有版本的集群。
+#   * RHEL/Fedora/SUSE：没有 pg_lsclusters，只有单一 PGDATA，端口写在
+#     $PGDATA/postgresql.conf 的 `port =` 行（也可能被注释，默认 5432）。
+#
+# 之前这里只有 pg_lsclusters 分支，Fedora 上一律返回“没有本地集群”，于是
+# preflight 把 5432 上正在运行的本地 PostgreSQL 当成“外部进程（例如 docker）”，
+# 转而去迁移集群端口，进而改坏 postgresql.conf 并让 postgresql.service 起不来。
 local_pg_cluster_port() {
     local version name port status online_port="" any_port=""
-    command -v pg_lsclusters >/dev/null 2>&1 || return 1
-    while read -r version name port status _; do
-        [[ "$port" =~ ^[0-9]+$ ]] || continue
-        [[ -n "$any_port" ]] || any_port=$port
-        if [[ "$status" == "online" ]]; then
-            online_port=$port
-            break
-        fi
-    done < <(pg_lsclusters --no-header 2>/dev/null)
-    if [[ -n "$online_port" ]]; then printf '%s' "$online_port"; return 0; fi
-    if [[ -n "$any_port" ]]; then printf '%s' "$any_port"; return 0; fi
+
+    if command -v pg_lsclusters >/dev/null 2>&1; then
+        while read -r version name port status _; do
+            [[ "$port" =~ ^[0-9]+$ ]] || continue
+            [[ -n "$any_port" ]] || any_port=$port
+            if [[ "$status" == "online" ]]; then
+                online_port=$port
+                break
+            fi
+        done < <(pg_lsclusters --no-header 2>/dev/null)
+        if [[ -n "$online_port" ]]; then printf '%s' "$online_port"; return 0; fi
+        if [[ -n "$any_port" ]]; then printf '%s' "$any_port"; return 0; fi
+    fi
+
+    # RHEL 系：单一 PGDATA。只要 PG_VERSION 存在就算本地集群存在。
+    # 注意用独立的循环变量名：PGDATA 是 PostgreSQL 自己的环境变量，不能用它
+    # 充当循环变量，否则会覆盖调用者的语义。
+    local candidate
+    for candidate in "${LAGRAN_PGDATA:-}" /var/lib/pgsql/data "${PGDATA:-}"; do
+        [[ -n "$candidate" && -s "$candidate/PG_VERSION" ]] || continue
+        port=$(pg_conf_declared_port "$candidate/postgresql.conf")
+        printf '%s' "${port:-5432}"
+        return 0
+    done
     return 1
+}
+
+# 从 postgresql.conf 里读出实际生效的 port（未注释的 port = N），没有则返回空。
+pg_conf_declared_port() {
+    local conf=$1 awk_bin_real
+    [[ -r "$conf" ]] || return 1
+    awk_bin_real=$(awk_bin) || return 1
+    # shellcheck disable=SC2086
+    $awk_bin_real '
+        /^[[:space:]]*port[[:space:]]*=/ {
+            v = $0
+            sub(/^[^=]*=[[:space:]]*/, "", v)
+            gsub(/[[:space:]"\047]/, "", v)
+            if (v ~ /^[0-9]+$/) { print v; exit }
+        }
+    ' "$conf"
 }
 
 migrate_local_pg_cluster_port() {
@@ -192,7 +336,7 @@ migrate_local_pg_cluster_port() {
 port_served_by_local_redis() {
     local port=$1
     command -v ss >/dev/null 2>&1 || return 1
-    # 同时支持 redis-server、valkey-server、valkey
+    # 同时支持 redis-server、valkey-server、valkey；Fedora 41+ 默认是 valkey。
     ss -H -ltnp "sport = :$port" 2>/dev/null | \
         grep -qE 'users:\(\("(redis-server|valkey-server|valkey)"'
 }
@@ -202,6 +346,9 @@ local_redis_config_file() {
         printf '%s' /etc/redis/redis.conf
     elif [[ -f /etc/valkey/valkey.conf ]]; then
         printf '%s' /etc/valkey/valkey.conf
+    elif [[ -f /etc/redis.conf ]]; then
+        # RHEL 系（老版本 redis 包）把配置直接放在 /etc/redis.conf
+        printf '%s' /etc/redis.conf
     else
         return 1
     fi
@@ -223,15 +370,19 @@ local_redis_service() {
 }
 
 local_redis_config_port() {
-    local conf
+    local conf awk_bin_real
     conf=$(local_redis_config_file) || return 1
-    awk '$1 == "port" && $2 ~ /^[0-9]+$/ && !seen { print $2; seen = 1 }' "$conf"
+    awk_bin_real=$(awk_bin) || return 1
+    # shellcheck disable=SC2086
+    $awk_bin_real '$1 == "port" && $2 ~ /^[0-9]+$/ && !seen { print $2; seen = 1 }' "$conf"
 }
 
 local_redis_password() {
-    local conf
+    local conf awk_bin_real
     conf=$(local_redis_config_file) || return 1
-    awk '
+    awk_bin_real=$(awk_bin) || return 1
+    # shellcheck disable=SC2086
+    $awk_bin_real '
         $1 == "requirepass" && $2 != "" && !seen {
             v = $2
             gsub(/^["\047]|["\047]$/, "", v)
@@ -314,10 +465,11 @@ migrate_local_redis_port() {
 
 redis_ping_at() {
     local port=$1 password=${2:-}
-    local auth=()
+    local cli auth=()
+    cli=$(redis_cli_bin) || return 1
     [[ -n "$password" ]] && auth=(-a "$password" --no-auth-warning)
-    command -v redis-cli >/dev/null 2>&1 \
-        && redis-cli -h 127.0.0.1 -p "$port" "${auth[@]}" ping 2>/dev/null | grep -qx PONG
+    # valkey-cli 接受与 redis-cli 相同的参数，包括 --no-auth-warning。
+    "$cli" -h 127.0.0.1 -p "$port" "${auth[@]}" ping 2>/dev/null | grep -qx PONG
 }
 
 local_redis_ping() {
@@ -441,9 +593,28 @@ prepare_redhat_postgresql() {
     local data=/var/lib/pgsql/data conf
     command -v postgresql-setup >/dev/null 2>&1 || return 0
     ensure_postgresql_runtime_dir
+
+    # postgresql-setup 在 systemd 下运行时会先检查 `systemctl show -p
+    # NeedDaemonReload`：只要 unit 文件在本次事务里变过（rpm 刚装完
+    # postgresql-server 就是这种情况），它就拒绝继续并提示先 daemon-reload。
+    # 它自己不会 reload，而 %post 触发时 daemon-reload 还没发生过，于是 initdb
+    # 直接失败——这是 Fedora 上最典型的一处“装完就挂”。这里先 reload 再调用。
+    if systemd_running && have systemctl; then
+        "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+    fi
+
     if [[ ! -s "$data/PG_VERSION" ]]; then
         printf 'Initializing PostgreSQL database in %s\n' "$data" >&2
-        postgresql-setup --initdb || fail 'failed to initialize PostgreSQL; check /var/lib/pgsql/initdb_postgresql.log'
+        if ! postgresql-setup --initdb; then
+            # 给出真正的原因，而不是只让用户去看日志。
+            local initlog=/var/lib/pgsql/initdb_postgresql.log
+            printf 'lagran-control package: postgresql-setup --initdb failed.\n' >&2
+            printf '  If the message above mentions systemd configuration or daemon-reload, run:\n' >&2
+            printf '      systemctl daemon-reload && postgresql-setup --initdb\n' >&2
+            printf '  then re-run: /usr/lib/lagran-control/configure\n' >&2
+            [[ -r "$initlog" ]] && { printf '  --- %s (last 40 lines) ---\n' "$initlog" >&2; tail -n 40 "$initlog" >&2 || true; }
+            fail 'failed to initialize PostgreSQL; see the diagnostics above'
+        fi
     fi
     conf="$data/postgresql.conf"
     [[ -f "$conf" ]] || fail "PostgreSQL configuration not found: $conf"
@@ -545,8 +716,13 @@ ensure_services() {
 }
 
 start_redis_without_systemd() {
-    local config conf_port
+    local config conf_port server
     config=$(local_redis_config_file 2>/dev/null || true)
+    server=$(redis_server_bin) || {
+        printf 'Neither redis-server nor valkey-server is runnable; %s\n' \
+            "$(pkg_install_hint redis-server)" >&2
+        return 1
+    }
     if port_listener "$REDIS_PORT" && ! port_served_by_local_redis "$REDIS_PORT"; then
         printf 'warning: Redis port %s is held by a non-local process; refusing to start a conflicting local Redis\n' \
             "$REDIS_PORT" >&2
@@ -555,12 +731,12 @@ start_redis_without_systemd() {
     if [[ -n "$config" && -f "$config" ]]; then
         conf_port=$(local_redis_config_port 2>/dev/null || true)
         if [[ -n "$conf_port" && "$conf_port" != "$REDIS_PORT" ]]; then
-            redis-server "$config" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+            "$server" "$config" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
         else
-            redis-server "$config" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+            "$server" "$config" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
         fi
     else
-        redis-server --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+        "$server" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
     fi
 }
 
@@ -641,9 +817,12 @@ create_local_database() {
 
     hba_rule='host lagran lagran 127.0.0.1/32 scram-sha-256'
     if ! grep -qxF "$hba_rule" "$hba"; then
+        local awk_bin_real
+        awk_bin_real=$(awk_bin) || fail 'awk is required to update pg_hba.conf'
         [[ -e "${hba}.lagran-backup" ]] || cp -a "$hba" "${hba}.lagran-backup"
         tmp=$(mktemp "${hba}.XXXXXX")
-        awk -v rule="$hba_rule" '
+        # shellcheck disable=SC2086
+        $awk_bin_real -v rule="$hba_rule" '
             BEGIN { inserted = 0 }
             /^[[:space:]]*#/ || /^[[:space:]]*$/ { print; next }
             !inserted { print rule; inserted = 1 }
@@ -862,6 +1041,10 @@ fi
 # 3. 如果还为空，启动第三种方法
 if [ -z "$local_ip" ]; then
     local_ip=$(ip addr show 2>/dev/null | grep 'inet ' | grep -v '127.0.0.1' | awk '{print $2}' | cut -d/ -f1 | head -n1 || true)
+fi
+# 4. 最后尝试一次，用本机名解析（部分容器没有 ip/hostname -I）
+if [ -z "$local_ip" ]; then
+    local_ip=$(getent ahostsv4 "$(uname -n)" 2>/dev/null | awk '{print $1; exit}' || true)
 fi
 bind_host=${FINAL_BIND%:*}
 if [[ -n "${CONTROL_PUBLIC_URL:-}" ]]; then
