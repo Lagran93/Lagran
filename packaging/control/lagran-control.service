@@ -1,23 +1,27 @@
 [Unit]
-Description=Lagran Control Plane
-After=network-online.target
+Description=Lagran CDN Control Plane
+After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=lagran-control
 Group=lagran-control
+SupplementaryGroups=lagran
 EnvironmentFile=/etc/lagran/control.env
-WorkingDirectory=/var/lib/lagran/control
+ExecStartPre=+/bin/mkdir -p /var/lib/lagran/control
+ExecStartPre=+/bin/chown lagran-control:lagran-control /var/lib/lagran/control
+ExecStartPre=+/bin/chmod 0750 /var/lib/lagran/control
+WorkingDirectory=/var/lib/lagran
 ExecStart=/usr/bin/lagran-control serve
-Restart=on-failure
-RestartSec=5
+Restart=always
+RestartSec=3
 LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=true
-ReadWritePaths=/var/lib/lagran/control /var/log/lagran-control
+ReadWritePaths=/var/lib/lagran /var/log/lagran
 
 [Install]
 WantedBy=multi-user.target

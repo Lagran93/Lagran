@@ -24,12 +24,17 @@ install -D -m 0644 %{_sourcedir}/lagran-update.path %{buildroot}%{_prefix}/lib/s
 install -D -m 0755 %{_sourcedir}/update.sh %{buildroot}%{_bindir}/lagran-update
 
 %pre
+getent group lagran >/dev/null 2>&1 || groupadd --system lagran
 getent group lagran-control >/dev/null 2>&1 || groupadd --system lagran-control
 if id -u lagran-control >/dev/null 2>&1; then
-    usermod --gid lagran-control --home /var/lib/lagran/control --shell /sbin/nologin lagran-control
+    primary_gid=$(id -g lagran-control)
+    if [ "$(getent group "$primary_gid" | cut -d: -f1)" = lagran ]; then
+        usermod --gid lagran-control lagran-control
+    fi
 else
-    useradd --system --gid lagran-control --home-dir /var/lib/lagran/control --shell /sbin/nologin lagran-control
+    useradd --system --gid lagran-control --home-dir /var/lib/lagran --shell /sbin/nologin lagran-control
 fi
+id -nG lagran-control | tr ' ' '\n' | grep -qx lagran || usermod -aG lagran lagran-control
 
 %post
 /usr/lib/lagran-control/configure

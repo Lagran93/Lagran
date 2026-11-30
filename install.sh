@@ -19,7 +19,9 @@ set -Eeuo pipefail
 REPO="${LAGRAN_REPO:-${GITHUB_REPOSITORY:-Lagran93/Lagran}}"
 VERSION="${LAGRAN_VERSION:-latest}"
 PREFIX="${LAGRAN_PREFIX:-/opt/lagran}"
-BIN_DIR="${LAGRAN_BIN_DIR:-$PREFIX/bin}"
+# Binaries default to /usr/bin so systemd units and the privileged updater can
+# find them without needing a custom prefix. Override with LAGRAN_BIN_DIR.
+BIN_DIR="${LAGRAN_BIN_DIR:-/usr/bin}"
 WEB_DIR="${LAGRAN_WEB_DIR:-$PREFIX/web}"
 CONF_DIR="${LAGRAN_CONF_DIR:-/etc/lagran}"
 DATA_DIR="${LAGRAN_DATA_DIR:-/var/lib/lagran}"
@@ -43,7 +45,8 @@ Components:
 Options:
   --repo <owner/repo>   GitHub repository (or LAGRAN_REPO)
   --version <tag>       Release tag, e.g. v1.2.3; default: latest
-  --prefix <dir>        Install prefix; default: /opt/lagran
+  --prefix <dir>        Web asset prefix; default: /opt/lagran
+                        (binaries go to /usr/bin, override with LAGRAN_BIN_DIR)
   --with-caddy          frontend only: write a Caddyfile example
   --no-start            install files/units but do not start systemd
   -h, --help
@@ -51,7 +54,8 @@ Options:
 Environment:
   LAGRAN_REPO=<owner/repo>       GitHub repository
   LAGRAN_VERSION=v1.2.3          Release tag
-  LAGRAN_PREFIX=/opt/lagran      Install prefix
+  LAGRAN_PREFIX=/opt/lagran      Web asset prefix (does not affect binaries)
+  LAGRAN_BIN_DIR=/usr/bin        Where binaries and updater scripts are installed
   LAGRAN_DATABASE_URL=...        control: existing PostgreSQL URL
   LAGRAN_DB_PASSWORD=...         control: password for new lagran role
   LAGRAN_DB_NAME=lagran          control: database name
@@ -146,7 +150,7 @@ parse_args() {
       *) die "unknown option: $1" ;;
     esac
   done
-  BIN_DIR="${LAGRAN_BIN_DIR:-$PREFIX/bin}"
+  BIN_DIR="${LAGRAN_BIN_DIR:-/usr/bin}"
   WEB_DIR="${LAGRAN_WEB_DIR:-$PREFIX/web}"
 }
 
@@ -203,6 +207,7 @@ SQL
 
 # ---------------------------------------------------------------------------
 # Directory layout
+#   /usr/bin/lagran-{control,edge,dns,update}    root:root  0755
 #   /var/lib/lagran                  root:lagran  2770  (shared container)
 #   /var/lib/lagran/control          lagran-control:lagran-control  0750
 #   /var/lib/lagran/edge             lagran-edge:lagran-edge        0750
@@ -429,6 +434,8 @@ RestartSec=3
 LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
 ReadWritePaths=${DATA_DIR} ${LOG_DIR}
 
 [Install]
@@ -444,7 +451,7 @@ install_update_helper() {
     install -m 0755 "$STAGE/update.sh" "$BIN_DIR/lagran-update"
   fi
   cat > "$CONF_DIR/update.env" <<EOF
-LAGRAN_PREFIX=${PREFIX}
+LAGRAN_PREFIX=$(dirname "$BIN_DIR")
 LAGRAN_DATA_DIR=${DATA_DIR}
 LAGRAN_UPDATE_REPO=${REPO}
 LAGRAN_UPDATE_REQUEST_PATH=${DATA_DIR}/control/update.request
@@ -490,7 +497,7 @@ install_edge_update_helper() {
   fi
   install -m 0755 "$STAGE/edge-update.sh" "$BIN_DIR/lagran-edge-update"
   cat > "$CONF_DIR/edge-update.env" <<EOF
-LAGRAN_PREFIX=${PREFIX}
+LAGRAN_PREFIX=$(dirname "$BIN_DIR")
 LAGRAN_DATA_DIR=${DATA_DIR}
 LAGRAN_UPDATE_REPO=${REPO}
 EDGE_UPDATE_REQUEST_PATH=${DATA_DIR}/edge/edge-update.request
