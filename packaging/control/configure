@@ -197,12 +197,14 @@ port_served_by_local_redis() {
 
 local_redis_config_port() {
     local conf=/etc/redis/redis.conf
+    [[ -f "$conf" ]] || conf=/etc/valkey/valkey.conf
     [[ -f "$conf" ]] || return 1
     awk '$1 == "port" && $2 ~ /^[0-9]+$/ && !seen { print $2; seen = 1 }' "$conf"
 }
 
 local_redis_password() {
     local conf=/etc/redis/redis.conf
+    [[ -f "$conf" ]] || conf=/etc/valkey/valkey.conf
     [[ -f "$conf" ]] || return 1
     awk '
         $1 == "requirepass" && $2 != "" && !seen {
@@ -226,7 +228,7 @@ find_free_redis_port() {
 migrate_local_redis_port() {
     local from_port=$1 to_port=$2 conf=/etc/redis/redis.conf tmp unit found=0
     [[ -f "$conf" ]] || return 1
-    for unit in redis-server.service redis.service; do
+    for unit in redis-server.service redis.service valkey.service; do
         if systemctl_unit_exists "$unit"; then
             "$SYSTEMCTL" stop "$unit" >/dev/null 2>&1 || true
             found=1
@@ -239,7 +241,7 @@ migrate_local_redis_port() {
     chmod --reference="$conf" "$tmp"
     mv -f "$tmp" "$conf"
     if (( found )); then
-        for unit in redis-server.service redis.service; do
+        for unit in redis-server.service redis.service valkey.service; do
             if systemctl_unit_exists "$unit"; then
                 "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || true
                 break
@@ -355,8 +357,34 @@ preflight_standard_ports() {
     fi
 }
 
+prepare_redhat_postgresql() {
+    local data=/var/lib/pgsql/data conf
+    command -v postgresql-setup >/dev/null 2>&1 || return 0
+    if [[ ! -s "$data/PG_VERSION" ]]; then
+        printf 'Initializing PostgreSQL database in %s\n' "$data" >&2
+        postgresql-setup --initdb || fail 'failed to initialize PostgreSQL; check /var/lib/pgsql/initdb_postgresql.log'
+    fi
+    conf="$data/postgresql.conf"
+    [[ -f "$conf" ]] || fail "PostgreSQL configuration not found: $conf"
+    if grep -Eq '^[[:space:]]*#?[[:space:]]*port[[:space:]]*=' "$conf"; then
+        sed -E -i "s/^[[:space:]]*#?[[:space:]]*port[[:space:]]*=.*/port = $PG_PORT/" "$conf"
+    else
+        printf '\nport = %s\n' "$PG_PORT" >> "$conf"
+    fi
+}
+
 start_postgresql_without_systemd() {
-    local cluster_line version name port status
+    local cluster_line version name port status log=/var/lib/pgsql/lagran-postgresql.log
+    # Fedora/RHEL uses one PGDATA tree instead of Debian clusters. Bypass the
+    # generic unit when it cannot start (common in WSL or when PGDATA is not
+    # exported correctly) and start the selected instance directly.
+    if [[ -s /var/lib/pgsql/data/PG_VERSION ]] && command -v pg_ctl >/dev/null 2>&1; then
+        "$SYSTEMCTL" stop postgresql.service >/dev/null 2>&1 || true
+        chown postgres:postgres /var/lib/pgsql/data "$log" 2>/dev/null || true
+        runuser -u postgres -- pg_ctl -D /var/lib/pgsql/data \
+            -o "-p $PG_PORT" -l "$log" -w start || return 1
+        return 0
+    fi
     if command -v pg_ctlcluster >/dev/null 2>&1 && command -v pg_lsclusters >/dev/null 2>&1; then
         while read -r version name port status _; do
             [[ "$port" == "$PG_PORT" ]] || continue
@@ -374,9 +402,7 @@ start_postgresql_without_systemd() {
 }
 
 ensure_services() {
-    if command -v postgresql-setup >/dev/null 2>&1 && [[ ! -s /var/lib/pgsql/data/PG_VERSION ]]; then
-        postgresql-setup --initdb
-    fi
+    prepare_redhat_postgresql
     "$SYSTEMCTL" enable --now postgresql.service >/dev/null 2>&1 || true
 
     # 只通过 unix socket 判断本地集群就绪，避免被同端口的 docker 容器误导。
@@ -407,6 +433,9 @@ ensure_services() {
 
 start_redis_without_systemd() {
     local config=/etc/redis/redis.conf conf_port
+    if [[ ! -f "$config" && -f /etc/valkey/valkey.conf ]]; then
+        config=/etc/valkey/valkey.conf
+    fi
     if port_listener "$REDIS_PORT" && ! port_served_by_local_redis "$REDIS_PORT"; then
         printf 'warning: Redis port %s is held by a non-local process; refusing to start a conflicting local Redis\n' "$REDIS_PORT" >&2
         return 1
@@ -447,7 +476,7 @@ configure_redis() {
         return 0
     fi
 
-    for unit in redis-server.service redis.service; do
+    for unit in redis-server.service redis.service valkey.service; do
         systemctl_unit_exists "$unit" || continue
         if ! "$SYSTEMCTL" enable "$unit" >/dev/null 2>&1 || ! "$SYSTEMCTL" start "$unit" >/dev/null 2>&1; then
             start_redis_without_systemd || true
