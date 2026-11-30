@@ -6,9 +6,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=lagran-control
-Group=lagran
+Group=lagran-control
 EnvironmentFile=/etc/lagran/control.env
-WorkingDirectory=/var/lib/lagran
+WorkingDirectory=/var/lib/lagran/control
 ExecStart=/usr/bin/lagran-control serve
 Restart=on-failure
 RestartSec=5
@@ -17,7 +17,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=true
-ReadWritePaths=/var/lib/lagran /var/log/lagran
+ReadWritePaths=/var/lib/lagran/control /var/log/lagran-control
 
 [Install]
 WantedBy=multi-user.target

@@ -5,7 +5,7 @@ Summary:        Lagran CDN control plane with embedded web console
 License:        AGPL-3.0-only
 URL:            https://github.com/Lagran93/Lagran
 BuildArch:      x86_64
-Requires:       systemd, openssl, curl, ca-certificates, shadow-utils, postgresql, postgresql-server, redis
+Requires:       systemd, openssl, curl, ca-certificates, shadow-utils, postgresql, postgresql-server, redis, iproute
 
 %description
 Lagran CDN control plane and its embedded web console.
@@ -24,9 +24,12 @@ install -D -m 0644 %{_sourcedir}/lagran-update.path %{buildroot}%{_prefix}/lib/s
 install -D -m 0755 %{_sourcedir}/update.sh %{buildroot}%{_bindir}/lagran-update
 
 %pre
-getent group lagran >/dev/null 2>&1 || groupadd --system lagran
 getent group lagran-control >/dev/null 2>&1 || groupadd --system lagran-control
-id -u lagran-control >/dev/null 2>&1 || useradd --system --gid lagran --home-dir /var/lib/lagran --shell /sbin/nologin lagran-control
+if id -u lagran-control >/dev/null 2>&1; then
+    usermod --gid lagran-control --home /var/lib/lagran/control --shell /sbin/nologin lagran-control
+else
+    useradd --system --gid lagran-control --home-dir /var/lib/lagran/control --shell /sbin/nologin lagran-control
+fi
 
 %post
 /usr/lib/lagran-control/configure

@@ -3,7 +3,7 @@ Version: @VERSION@
 Section: web
 Priority: optional
 Architecture: amd64
-Depends: systemd, openssl, curl, ca-certificates, passwd, postgresql, redis-server
+Depends: systemd, openssl, curl, ca-certificates, passwd, postgresql, redis-server, iproute2
 Maintainer: Lagran Team <maintainers@lagran.dev>
 Homepage: https://github.com/Lagran93/Lagran
 Description: Lagran CDN control plane with embedded web console

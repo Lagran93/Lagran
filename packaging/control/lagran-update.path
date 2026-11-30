@@ -2,7 +2,7 @@
 Description=Watch for Lagran CDN update requests
 
 [Path]
-PathExists=/var/lib/lagran/update.request
+PathExists=/var/lib/lagran/control/update.request
 Unit=lagran-update.service
 
 [Install]

@@ -76,7 +76,7 @@ Environment:
   CC_REDIS_TIMEOUT_MS=...        edge: cross-node CC Redis budget (default 50)
   RATE_LIMIT_REDIS_PREFIX=...    edge: default lagran:rate
   LARGE_CACHE_ENABLED=true|false edge: large-object disk cache (default false)
-  LARGE_CACHE_DIR=...            edge: default /var/lib/lagran/large-cache
+  LARGE_CACHE_DIR=...            edge: default /var/lib/lagran/edge/large-cache
   LARGE_CACHE_MAX_OBJECT_BYTES=  edge: default 1 GiB
   LARGE_CACHE_FILL_MAX_BYTES=    edge: default 0 (object max); per-object fill cap
   LARGE_CACHE_CHUNK_BYTES=       edge: fixed Range chunk size (default 1 MiB)
@@ -109,10 +109,6 @@ safe_extract() {
     return 1
   fi
   verbose="$(tar -tvzf "${archive}" 2>/dev/null)" || { die "cannot inspect archive ${archive}"; return 1; }
-  # The first character of each verbose line is the member type: `-` file,
-  # `d` directory, `l` symlink, `h` hardlink. Reject the link kinds. `die` only
-  # exits the process in production, but return explicitly so the extract below
-  # can never run after a rejection.
   while IFS= read -r line; do
     case "${line}" in
       l*|h*) found_link=1; break ;;
@@ -205,48 +201,96 @@ SQL
   printf 'postgres://%s:%s@127.0.0.1:5432/%s' "$db_user" "$db_pass" "$db_name"
 }
 
+# ---------------------------------------------------------------------------
+# Directory layout
+#   /var/lib/lagran                  root:lagran  2770  (shared container)
+#   /var/lib/lagran/control          lagran-control:lagran-control  0750
+#   /var/lib/lagran/edge             lagran-edge:lagran-edge        0750
+#   /var/lib/lagran/dns              lagran-dns:lagran-dns          0750
+#   /var/lib/lagran/certs            lagran-edge:lagran  0750  (edge writes, control reads)
+#   /var/lib/lagran/cache            lagran-edge:lagran  0750  (edge writes, control reads)
+#   /var/log/lagran                  root:lagran  2770  (shared log container)
+#   /etc/lagran/<svc>.env            root:<svc-group>  0640
+# ---------------------------------------------------------------------------
 ensure_dirs() {
-  install -d -m 0755 "$PREFIX" "$BIN_DIR" "$CONF_DIR" "$DATA_DIR" "$LOG_DIR"
+  getent group lagran >/dev/null 2>&1 || groupadd --system lagran
+  install -d -m 0755 "$PREFIX" "$BIN_DIR" "$CONF_DIR" "$LOG_DIR"
+  install -d -o root -g lagran -m 2770 "$DATA_DIR"
+  # install -d does not repair permissions on existing dirs; enforce explicitly
+  # so upgraded installs converge to the new layout.
+  chown root:lagran "$DATA_DIR" 2>/dev/null || true
+  chmod 2770 "$DATA_DIR" 2>/dev/null || true
+  chown root:lagran "$LOG_DIR" 2>/dev/null || true
+  chmod 2770 "$LOG_DIR" 2>/dev/null || true
+}
+
+# Migrate the legacy layout where control / edge kept their request files
+# directly under $DATA_DIR. Moving them into per-service private subdirectories
+# prevents one compromised service from triggering the privileged updater of
+# another (update.request is a root-execution trigger).
+migrate_legacy_layout() {
+  local pair
+  for pair in "update.request:control" "update.status:control" \
+              "edge-update.request:edge" "edge-update.status:edge"; do
+    local name="${pair%%:*}" sub="${pair##*:}"
+    if [[ -f "${DATA_DIR}/${name}" ]]; then
+      mv -f "${DATA_DIR}/${name}" "${DATA_DIR}/${sub}/${name}" 2>/dev/null || true
+    fi
+  done
+  if [[ -d "${DATA_DIR}/large-cache" && ! -d "${DATA_DIR}/edge/large-cache" ]]; then
+    mv "${DATA_DIR}/large-cache" "${DATA_DIR}/edge/large-cache" 2>/dev/null || true
+  fi
+  rm -f "${DATA_DIR}"/update.request.tmp "${DATA_DIR}"/update.request.tmp.* 2>/dev/null || true
+  rm -f "${DATA_DIR}"/edge-update.request.tmp "${DATA_DIR}"/edge-update.request.tmp.* 2>/dev/null || true
 }
 
 ensure_users() {
-  getent group lagran >/dev/null 2>&1 || groupadd --system lagran
-  # One account per service. A single `lagran` uid meant a DNS compromise could
-  # read control.env (JWT secret, agent token, database password). The shared
-  # `lagran` group still allows all services to use the same data dir, while each
-  # env file is owned by its own group and is therefore unreadable by the other
-  # service accounts. No process is a member of those groups: systemd reads
-  # EnvironmentFile as root before dropping privileges.
-  local user
+  # One private group per service. Each service account's primary group is its
+  # own private group, and membership in the shared `lagran` group is added
+  # explicitly so the account can traverse $DATA_DIR and the shared subdirs
+  # (certs/cache). The env files remain owned by the private service group, so
+  # no other service account can read them.
+  local user primary_gid
   for user in lagran-control lagran-edge lagran-dns; do
     getent group "$user" >/dev/null 2>&1 || groupadd --system "$user"
     if ! id -u "$user" >/dev/null 2>&1; then
-      useradd --system --gid lagran --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$user"
+      useradd --system --gid "$user" --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$user"
+    else
+      # Upgrade: old installs used the shared `lagran` group as primary group.
+      primary_gid="$(id -g "$user")"
+      if [[ "$(getent group "$primary_gid" 2>/dev/null | cut -d: -f1)" == "lagran" ]]; then
+        usermod -g "$user" "$user"
+      fi
+    fi
+    if ! id -nG "$user" | tr ' ' '\n' | grep -qx lagran; then
+      usermod -aG lagran "$user"
     fi
   done
   # Keep the legacy account for existing installs; it no longer runs a service.
   id -u lagran >/dev/null 2>&1 || \
     useradd --system --gid lagran --home-dir "$DATA_DIR" --shell /usr/sbin/nologin lagran
-  chown -R root:lagran "$DATA_DIR" "$LOG_DIR" 2>/dev/null || true
-  chmod -R g+rwX "$DATA_DIR" "$LOG_DIR" 2>/dev/null || true
-  # The control plane queues updates by creating a file in DATA_DIR. Older
-  # releases left that directory root:lagran 0755 (or lagran:lagran), where the
-  # split lagran-control account can only read/traverse. Make the top level
-  # group-writable and setgid so newly queued files keep the shared group.
-  chgrp lagran "$DATA_DIR" 2>/dev/null || true
-  chmod g+rwxs "$DATA_DIR" 2>/dev/null || true
-  # A previous control run as the legacy `lagran` user may have left the
-  # update temp file owned by a uid the new service account cannot write.
-  rm -f "$DATA_DIR"/update.request.tmp "$DATA_DIR"/update.request.tmp.* 2>/dev/null || true
-  # Upgrade migration: files created by the old single `lagran` account may be
-  # group-writable but owned by another user. The edge now replaces cert/key
-  # files atomically through the directory, but handing it the cert/cache tree
-  # also keeps `ls -l` and manual cleanup predictable.
+
+  # Private data subdirectories, owned by their service account.
+  install -d -o lagran-control -g lagran-control -m 0750 "${DATA_DIR}/control"
+  install -d -o lagran-edge    -g lagran-edge    -m 0750 "${DATA_DIR}/edge"
+  install -d -o lagran-dns     -g lagran-dns     -m 0750 "${DATA_DIR}/dns"
+
+  migrate_legacy_layout
+
+  # Shared subdirs: edge writes, lagran group reads.
   local sub
-  for sub in certs cache large-cache; do
-    if [[ -d "$DATA_DIR/$sub" ]]; then
-      chown -R lagran-edge:lagran "$DATA_DIR/$sub" 2>/dev/null || true
-    fi
+  for sub in certs cache; do
+    install -d -o lagran-edge -g lagran -m 0750 "${DATA_DIR}/${sub}"
+    chown -R lagran-edge:lagran "${DATA_DIR}/${sub}" 2>/dev/null || true
+    chmod -R g+rX "${DATA_DIR}/${sub}" 2>/dev/null || true
+  done
+
+  # Final pass: lock down the private dirs even if a previous run as a
+  # different uid left them looser.
+  for user in lagran-control lagran-edge lagran-dns; do
+    local sub2="${user#lagran-}"
+    chown -R "${user}:${user}" "${DATA_DIR}/${sub2}" 2>/dev/null || true
+    chmod 0750 "${DATA_DIR}/${sub2}" 2>/dev/null || true
   done
 }
 
@@ -266,7 +310,6 @@ install_binary() {
     entries="$(find "$STAGE" -maxdepth 2 -type f -printf '%P ' 2>/dev/null | cut -c1-400)"
     die "release does not contain $name${entries:+ (found: $entries)}"
   fi
-  # GitHub artifact downloads may lose the executable bit; force 0755 here.
   install -m 0755 "$src" "$BIN_DIR/$name"
 }
 
@@ -288,9 +331,6 @@ resolve_release() {
   TMP="$(mktemp -d)"
   trap 'rm -rf "${TMP:-}"' EXIT
   curl -fL --retry 3 --retry-delay 2 "$base/$asset" -o "$TMP/$asset"
-  # Refuse to install an unverified release. The previous fallback turned a
-  # missing or tampered SHA256SUMS into a silent downgrade to "install whatever
-  # the network gave us", executed as root.
   if ! curl -fsSL "$base/SHA256SUMS" -o "$TMP/SHA256SUMS"; then
     die "SHA256SUMS unavailable for ${VERSION}; refusing to install an unverified release"
   fi
@@ -300,7 +340,6 @@ resolve_release() {
   STAGE="$TMP/stage"
   mkdir -p "$STAGE"
   safe_extract "$TMP/$asset" "$STAGE"
-  # Some old bundles wrap everything in a top-level directory.
   if [[ ! -d "$STAGE/bin" && ! -f "$STAGE/lagran-control" ]]; then
     local nested
     nested="$(find "$STAGE" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null || true)"
@@ -314,6 +353,10 @@ write_control_env() {
   local env_file="$CONF_DIR/control.env"
   if [[ -f "$env_file" ]]; then
     log "Keeping existing $env_file"
+    # Upgrade: move request/status paths out of the shared $DATA_DIR top level
+    # into the control-private subdirectory.
+    sed -i "s|^LAGRAN_UPDATE_REQUEST_PATH=${DATA_DIR}/update\.request\$|LAGRAN_UPDATE_REQUEST_PATH=${DATA_DIR}/control/update.request|" "$env_file" 2>/dev/null || true
+    sed -i "s|^LAGRAN_UPDATE_STATUS_PATH=${DATA_DIR}/update\.status\$|LAGRAN_UPDATE_STATUS_PATH=${DATA_DIR}/control/update.status|" "$env_file" 2>/dev/null || true
     chown root:lagran-control "$env_file" 2>/dev/null || true
     chmod 0640 "$env_file"
     return
@@ -322,17 +365,10 @@ write_control_env() {
   database_url="$(setup_database)"
   local jwt_secret="${LAGRAN_JWT_SECRET:-$(rand_hex 32)}"
   local agent_token="${LAGRAN_AGENT_TOKEN:-$(rand_hex 24)}"
-  # With Caddy the console is proxied over loopback, so the control API does
-  # not need to listen on every interface.
   local default_bind="0.0.0.0:8080"
   if [[ "$WITH_CADDY" == "1" ]]; then default_bind="127.0.0.1:8080"; fi
   local bind="${LAGRAN_CONTROL_BIND:-$default_bind}"
-  # Never create the well-known demo account by default: it is incompatible
-  # with REQUIRE_SECURE_SECRETS=true below, so the service would refuse to boot.
   local seed_demo="${LAGRAN_SEED_DEMO:-false}"
-  # Shared HMAC key for signed WAF rulepacks. Required by both the control plane
-  # and every edge; a fresh install must generate it or the control plane
-  # exits with "WAF_RULEPACK_SECRET is not set".
   local waf_rulepack_secret="${LAGRAN_WAF_RULEPACK_SECRET:-$(rand_hex 32)}"
   local public_url="${LAGRAN_CONTROL_PUBLIC_URL:-${CONTROL_PUBLIC_URL:-}}"
   umask 077
@@ -358,8 +394,8 @@ LOG_RETENTION_DAYS=14
 ALERT_EVAL_SECS=30
 LAGRAN_UPDATE_REPO=${REPO}
 LAGRAN_UPDATE_HELPER=${BIN_DIR}/lagran-update
-LAGRAN_UPDATE_REQUEST_PATH=${DATA_DIR}/update.request
-LAGRAN_UPDATE_STATUS_PATH=${DATA_DIR}/update.status
+LAGRAN_UPDATE_REQUEST_PATH=${DATA_DIR}/control/update.request
+LAGRAN_UPDATE_STATUS_PATH=${DATA_DIR}/control/update.status
 EOF
   chown root:lagran-control "$env_file"
   chmod 0640 "$env_file"
@@ -378,15 +414,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=lagran-control
-Group=lagran
+Group=lagran-control
+SupplementaryGroups=lagran
 EnvironmentFile=${CONF_DIR}/control.env
-# Repair the shared data directory before dropping privileges. Upgrades from
-# the legacy single-user layout can leave it root:lagran 0755, where the split
-# lagran-control account cannot create update.request. The + prefix runs these
-# helpers as root even though User= is set below.
-ExecStartPre=+/bin/mkdir -p ${DATA_DIR}
-ExecStartPre=+/bin/chgrp lagran ${DATA_DIR}
-ExecStartPre=+/bin/chmod g+rwxs ${DATA_DIR}
+# Repair the control-private data directory before dropping privileges. The
+# + prefix runs these helpers as root even though User= is set below.
+ExecStartPre=+/bin/mkdir -p ${DATA_DIR}/control
+ExecStartPre=+/bin/chown lagran-control:lagran-control ${DATA_DIR}/control
+ExecStartPre=+/bin/chmod 0750 ${DATA_DIR}/control
 ExecStart=${BIN_DIR}/lagran-control
 WorkingDirectory=${DATA_DIR}
 Restart=always
@@ -394,6 +429,7 @@ RestartSec=3
 LimitNOFILE=65535
 NoNewPrivileges=true
 PrivateTmp=true
+ReadWritePaths=${DATA_DIR} ${LOG_DIR}
 
 [Install]
 WantedBy=multi-user.target
@@ -411,8 +447,8 @@ install_update_helper() {
 LAGRAN_PREFIX=${PREFIX}
 LAGRAN_DATA_DIR=${DATA_DIR}
 LAGRAN_UPDATE_REPO=${REPO}
-LAGRAN_UPDATE_REQUEST_PATH=${DATA_DIR}/update.request
-LAGRAN_UPDATE_STATUS_PATH=${DATA_DIR}/update.status
+LAGRAN_UPDATE_REQUEST_PATH=${DATA_DIR}/control/update.request
+LAGRAN_UPDATE_STATUS_PATH=${DATA_DIR}/control/update.status
 EOF
   chmod 0644 "$CONF_DIR/update.env"
   cat > /etc/systemd/system/lagran-update.service <<EOF
@@ -431,7 +467,7 @@ EOF
 Description=Watch for Lagran CDN update requests
 
 [Path]
-PathExists=${DATA_DIR}/update.request
+PathExists=${DATA_DIR}/control/update.request
 Unit=lagran-update.service
 
 [Install]
@@ -457,8 +493,8 @@ install_edge_update_helper() {
 LAGRAN_PREFIX=${PREFIX}
 LAGRAN_DATA_DIR=${DATA_DIR}
 LAGRAN_UPDATE_REPO=${REPO}
-EDGE_UPDATE_REQUEST_PATH=${DATA_DIR}/edge-update.request
-EDGE_UPDATE_STATUS_PATH=${DATA_DIR}/edge-update.status
+EDGE_UPDATE_REQUEST_PATH=${DATA_DIR}/edge/edge-update.request
+EDGE_UPDATE_STATUS_PATH=${DATA_DIR}/edge/edge-update.status
 EOF
   chmod 0644 "$CONF_DIR/edge-update.env"
   cat > /etc/systemd/system/lagran-edge-update.service <<EOF
@@ -477,7 +513,7 @@ EOF
 Description=Watch for Lagran CDN edge update requests
 
 [Path]
-PathExists=${DATA_DIR}/edge-update.request
+PathExists=${DATA_DIR}/edge/edge-update.request
 Unit=lagran-edge-update.service
 
 [Install]
@@ -497,6 +533,8 @@ write_edge_env() {
   local env_file="$CONF_DIR/edge.env"
   if [[ -f "$env_file" ]]; then
     log "Keeping existing $env_file"
+    sed -i "s|^EDGE_UPDATE_REQUEST_PATH=${DATA_DIR}/edge-update\.request\$|EDGE_UPDATE_REQUEST_PATH=${DATA_DIR}/edge/edge-update.request|" "$env_file" 2>/dev/null || true
+    sed -i "s|^LARGE_CACHE_DIR=${DATA_DIR}/large-cache\$|LARGE_CACHE_DIR=${DATA_DIR}/edge/large-cache|" "$env_file" 2>/dev/null || true
     chown root:lagran-edge "$env_file" 2>/dev/null || true
     chmod 0640 "$env_file"
     return
@@ -507,12 +545,7 @@ write_edge_env() {
   local edge_listen="${EDGE_LISTEN:-0.0.0.0:80}"
   local admin_listen="${EDGE_ADMIN_LISTEN:-127.0.0.1:8081}"
   local agent_url="${AGENT_URL:-http://127.0.0.1:8081}"
-  # Clearance cookies and challenge nonces must be signed with the same key on
-  # every edge. Generate one per install; multi-edge deployments should pass the
-  # same CHALLENGE_SECRET to each installer.
   local challenge_secret="${CHALLENGE_SECRET:-$(rand_hex 32)}"
-  # Signed WAF rulepacks need the same key as the control plane. Reuse the one
-  # written to control.env when this host also runs the control plane.
   local waf_rulepack_secret="${WAF_RULEPACK_SECRET:-}"
   if [[ -z "$waf_rulepack_secret" && -f "$CONF_DIR/control.env" ]]; then
     waf_rulepack_secret="$(sed -n 's/^WAF_RULEPACK_SECRET=//p' "$CONF_DIR/control.env" | tail -1)"
@@ -541,7 +574,7 @@ CC_DOWNLOAD_MULTIPLIER=${CC_DOWNLOAD_MULTIPLIER:-2}
 CC_BEHAVIOR_ENABLED=${CC_BEHAVIOR_ENABLED:-false}
 CC_BEHAVIOR_SCORE=${CC_BEHAVIOR_SCORE:-4}
 LARGE_CACHE_ENABLED=${LARGE_CACHE_ENABLED:-false}
-LARGE_CACHE_DIR=${LARGE_CACHE_DIR:-${DATA_DIR}/large-cache}
+LARGE_CACHE_DIR=${LARGE_CACHE_DIR:-${DATA_DIR}/edge/large-cache}
 LARGE_CACHE_MIN_OBJECT_BYTES=${LARGE_CACHE_MIN_OBJECT_BYTES:-8388608}
 LARGE_CACHE_MAX_OBJECT_BYTES=${LARGE_CACHE_MAX_OBJECT_BYTES:-1073741824}
 LARGE_CACHE_FILL_MAX_BYTES=${LARGE_CACHE_FILL_MAX_BYTES:-0}
@@ -552,7 +585,7 @@ LARGE_CACHE_MIN_FREE_BYTES=${LARGE_CACHE_MIN_FREE_BYTES:-1073741824}
 LARGE_CACHE_MAX_BYTES=${LARGE_CACHE_MAX_BYTES:-21474836480}
 CHALLENGE_SECRET=${challenge_secret}
 EDGE_UPDATE_HELPER=${BIN_DIR}/lagran-edge-update
-EDGE_UPDATE_REQUEST_PATH=${DATA_DIR}/edge-update.request
+EDGE_UPDATE_REQUEST_PATH=${DATA_DIR}/edge/edge-update.request
 EOF
   chown root:lagran-edge "$env_file"
   chmod 0640 "$env_file"
@@ -568,14 +601,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=lagran-edge
-Group=lagran
+Group=lagran-edge
+SupplementaryGroups=lagran
 EnvironmentFile=${CONF_DIR}/edge.env
-# The edge writes cache/cert files and (when asked by the control plane) an
-# edge-update.request inside the shared data directory. Repair the top-level
-# mode on every start so a legacy 0755 root:lagran directory does not block it.
-ExecStartPre=+/bin/mkdir -p ${DATA_DIR}
-ExecStartPre=+/bin/chgrp lagran ${DATA_DIR}
-ExecStartPre=+/bin/chmod g+rwxs ${DATA_DIR}
+# Ensure the edge-private data directory exists and is owned by the edge user.
+ExecStartPre=+/bin/mkdir -p ${DATA_DIR}/edge
+ExecStartPre=+/bin/chown lagran-edge:lagran-edge ${DATA_DIR}/edge
+ExecStartPre=+/bin/chmod 0750 ${DATA_DIR}/edge
 ExecStart=${BIN_DIR}/lagran-edge
 WorkingDirectory=${DATA_DIR}
 Restart=always
@@ -583,8 +615,6 @@ RestartSec=3
 LimitNOFILE=1048576
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-# Hardening shared with the control unit. UMask matters most here: the edge
-# writes TLS private keys to disk, and without it they land as 0644.
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
@@ -640,8 +670,12 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=lagran-dns
-Group=lagran
+Group=lagran-dns
+SupplementaryGroups=lagran
 EnvironmentFile=${CONF_DIR}/dns.env
+ExecStartPre=+/bin/mkdir -p ${DATA_DIR}/dns
+ExecStartPre=+/bin/chown lagran-dns:lagran-dns ${DATA_DIR}/dns
+ExecStartPre=+/bin/chmod 0750 ${DATA_DIR}/dns
 ExecStart=${BIN_DIR}/lagran-dns
 WorkingDirectory=${DATA_DIR}
 Restart=always
@@ -661,20 +695,10 @@ WantedBy=multi-user.target
 EOF
 }
 
-# Fail loudly if the SPA directory is not readable by a non-root user.
-#
-# The reverse proxy runs as its own account, and `file_server` answers 403 rather
-# than 404 when it cannot traverse the root — which is how an upgrade made the
-# console unreachable while the control plane stayed healthy. Checking from root
-# would not catch it, so the read is attempted as `nobody`.
 check_web_readable() {
   local dir="$1"
   local index="${dir}/index.html"
   [[ -f "$index" ]] || die "web root is missing ${index}"
-  # Probe as uid 65534 if this process can drop privileges and setpriv exists.
-  # When it cannot, skip rather than fail: a missing probe tool must not abort an
-  # otherwise correct install (the earlier draft treated "setpriv unavailable" as
-  # "not readable" and would have blocked every non-root run).
   if ! command -v setpriv >/dev/null 2>&1 \
      || ! setpriv --reuid=65534 --regid=65534 --clear-groups true 2>/dev/null; then
     warn "cannot drop privileges to verify ${dir}; skipping the readability check"

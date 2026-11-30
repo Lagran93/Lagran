@@ -4,9 +4,21 @@ set -Eeuo pipefail
 CONF_DIR=/etc/lagran
 CONF_FILE="$CONF_DIR/control.env"
 TEMPLATE=/usr/share/lagran-control/control.env.template
-PG_PORT=5432
-STATE_DIR=/var/lib/lagran
+
+# 权限模型（三服务隔离）：
+#   /etc/lagran                       root:root        0755  （仅作容器）
+#   /etc/lagran/control.env           root:lagran-control  0640
+#   /var/lib/lagran                   root:root        0755  （仅作容器）
+#   /var/lib/lagran/control           lagran-control:lagran-control 0750
+#   /var/log/lagran-control           lagran-control:lagran-control 0750
+# 用户 lagran-control 的主组就是 lagran-control，不再使用共享组 lagran。
+STATE_DIR=/var/lib/lagran/control
+PARENT_STATE_DIR=/var/lib/lagran
+LOG_DIR=/var/log/lagran-control
 MARKER="$STATE_DIR/.package-setup-complete"
+
+PG_PORT=5432
+REDIS_PORT=6379
 SYSTEMCTL=${LAGRAN_SYSTEMCTL:-systemctl}
 CURL=${LAGRAN_CURL:-curl}
 
@@ -25,8 +37,6 @@ quote_value() {
 }
 
 if [[ $EUID -ne 0 ]]; then fail 'installation must run as root'; fi
-# FIX(P2): 校验 FINAL_BIND 必须是 host:port，避免 CONTROL_BIND=8080 这种只有端口的形式
-# 通过校验后却在服务绑定时失败。
 if [[ "$FINAL_BIND" != *:* ]]; then
     fail "CONTROL_BIND/CONTROL_PORT must be host:port (e.g. 127.0.0.1:8080), got: $FINAL_BIND"
 fi
@@ -35,19 +45,21 @@ if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
 fi
 
 ensure_accounts() {
-    getent group lagran >/dev/null || groupadd --system lagran
+    # 每服务独立组 + 独立用户，主组即服务私有组，互不重叠。
     getent group lagran-control >/dev/null || groupadd --system lagran-control
     if ! id -u lagran-control >/dev/null 2>&1; then
-        useradd --system --gid lagran --home-dir "$STATE_DIR" --shell /usr/sbin/nologin lagran-control
+        useradd --system --gid lagran-control --home-dir "$STATE_DIR" --shell /usr/sbin/nologin lagran-control
+    else
+        usermod --gid lagran-control --home "$STATE_DIR" lagran-control
     fi
-    # FIX(P0): 服务用户主组是 lagran，但配置文件是 root:lagran-control 0640。
-    # 如果服务进程自己读取 control.env，会 Permission denied。
-    # 将服务用户加入 lagran-control 附加组，使 EnvironmentFile= 和自读两种方式都能工作。
-    if ! id -nG lagran-control | tr ' ' '\n' | grep -qx lagran-control; then
-        usermod -aG lagran-control lagran-control
-    fi
-    install -d -o root -g lagran -m 2770 "$STATE_DIR" /var/log/lagran
+    # 父目录只作容器，root 拥有，0755 允许穿越但不允许写。
+    install -d -o root -g root -m 0755 "$PARENT_STATE_DIR"
     install -d -o root -g root -m 0755 "$CONF_DIR"
+    # 服务私有数据目录与日志目录：所有者直接是服务用户，0750。
+    install -d -o lagran-control -g lagran-control -m 0750 "$STATE_DIR"
+    install -d -o lagran-control -g lagran-control -m 0750 "$LOG_DIR"
+    chown -R lagran-control:lagran-control "$STATE_DIR" "$LOG_DIR"
+    chmod 0750 "$STATE_DIR" "$LOG_DIR"
 }
 
 systemctl_unit_exists() {
@@ -58,11 +70,85 @@ systemctl_unit_exists() {
     return 1
 }
 
+port_listener() {
+    local port=$1
+    command -v ss >/dev/null 2>&1 || return 1
+    ss -H -ltn "sport = :$port" 2>/dev/null | grep -q .
+}
+
+show_port_diagnostics() {
+    local port=$1
+    printf '  listeners on %s:\n' "$port" >&2
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltnp "sport = :$port" 2>&1 || true
+    else
+        printf '  ss is unavailable; install iproute2/iproute for port diagnostics.\n' >&2
+    fi
+}
+
+preflight_standard_ports() {
+    local cluster_line cluster_port redis_port configured_port
+
+    if command -v pg_isready >/dev/null 2>&1 && pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
+        PG_PORT=5432
+    elif command -v pg_lsclusters >/dev/null 2>&1; then
+        while IFS= read -r cluster_line; do
+            cluster_port=$(awk '{print $3}' <<< "$cluster_line")
+            [[ "$cluster_port" =~ ^[0-9]+$ ]] || continue
+            if pg_isready -h 127.0.0.1 -p "$cluster_port" >/dev/null 2>&1; then
+                PG_PORT=$cluster_port
+                break
+            fi
+            [[ "$cluster_line" == *online* ]] || [[ -n "${configured_port:-}" ]] || configured_port=$cluster_port
+        done < <(pg_lsclusters --no-header 2>/dev/null || true)
+        if [[ -n "${configured_port:-}" && "$PG_PORT" == 5432 && "$configured_port" != 5432 ]]; then
+            PG_PORT=$configured_port
+        fi
+    fi
+    if [[ "$PG_PORT" == 5432 ]] && ! pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1 && command -v ss >/dev/null 2>&1; then
+        for cluster_port in $(ss -H -ltn 2>/dev/null | awk '{print $4}' | sed 's/.*://' | awk '$1 ~ /^[0-9]+$/ {print $1}' | sort -nu); do
+            [[ "$cluster_port" == 5432 ]] && continue
+            if pg_isready -h 127.0.0.1 -p "$cluster_port" >/dev/null 2>&1; then
+                PG_PORT=$cluster_port
+                break
+            fi
+        done
+    fi
+    if port_listener "$PG_PORT"; then
+        printf 'Using PostgreSQL TCP port %s\n' "$PG_PORT" >&2
+    else
+        printf 'PostgreSQL TCP port %s is not listening yet; the package will start the configured cluster on this port\n' "$PG_PORT" >&2
+    fi
+
+    if redis_ping; then
+        REDIS_PORT=6379
+    else
+        for redis_port in $(
+            {
+                awk '$1 == "port" && $2 ~ /^[0-9]+$/ {print $2}' /etc/redis/redis.conf /etc/redis/*.conf 2>/dev/null
+                if command -v ss >/dev/null 2>&1; then
+                    ss -H -ltn 2>/dev/null | awk '{print $4}' | sed 's/.*://' | awk '$1 ~ /^[0-9]+$/ {print $1}'
+                fi
+            } | sort -nu
+        ); do
+            [[ "$redis_port" == 6379 ]] && continue
+            REDIS_PORT=$redis_port
+            if redis_ping; then
+                break
+            fi
+        done
+        if redis_ping; then
+            printf 'Using Redis TCP port %s\n' "$REDIS_PORT" >&2
+        else
+            printf 'Redis TCP port %s is not responding yet; the package will start/configure Redis on this port\n' "$REDIS_PORT" >&2
+        fi
+    fi
+}
+
 ensure_services() {
     if command -v postgresql-setup >/dev/null 2>&1 && [[ ! -s /var/lib/pgsql/data/PG_VERSION ]]; then
         postgresql-setup --initdb
     fi
-    # FIX(P1): 检查 enable/start 的返回值，避免后续在 TCP 认证阶段报误导性错误。
     "$SYSTEMCTL" enable --now postgresql.service \
         || fail 'failed to enable/start postgresql.service; check systemctl status postgresql'
 
@@ -79,18 +165,16 @@ ensure_services() {
 
 redis_ping() {
     local auth=()
-    # FIX(P2): 支持带密码的 Redis。
     if [[ -n "${REDIS_PASSWORD:-}" ]]; then
         auth=(-a "$REDIS_PASSWORD")
     fi
     command -v redis-cli >/dev/null 2>&1 \
-        && redis-cli -h 127.0.0.1 -p 6379 "${auth[@]}" ping 2>/dev/null | grep -qx PONG
+        && redis-cli -h 127.0.0.1 -p "$REDIS_PORT" "${auth[@]}" ping 2>/dev/null | grep -qx PONG
 }
 
 configure_redis() {
     local unit
 
-    # FIX(P2): 若用户显式提供 REDIS_URL，直接使用，避免误判。
     if [[ -n "${REDIS_URL:-}" ]]; then
         printf '%s' "$REDIS_URL"
         return 0
@@ -98,9 +182,9 @@ configure_redis() {
 
     if redis_ping; then
         if [[ -n "${REDIS_PASSWORD:-}" ]]; then
-            printf 'redis://:%s@127.0.0.1:6379/0' "$REDIS_PASSWORD"
+            printf 'redis://:%s@127.0.0.1:%s/0' "$REDIS_PASSWORD" "$REDIS_PORT"
         else
-            printf 'redis://127.0.0.1:6379/0'
+            printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
         fi
         return 0
     fi
@@ -113,9 +197,9 @@ configure_redis() {
             journalctl -u "$unit" -n 40 --no-pager >&2 || true
             if redis_ping; then
                 if [[ -n "${REDIS_PASSWORD:-}" ]]; then
-                    printf 'redis://:%s@127.0.0.1:6379/0' "$REDIS_PASSWORD"
+                    printf 'redis://:%s@127.0.0.1:%s/0' "$REDIS_PASSWORD" "$REDIS_PORT"
                 else
-                    printf 'redis://127.0.0.1:6379/0'
+                    printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
                 fi
                 return 0
             fi
@@ -124,9 +208,9 @@ configure_redis() {
         for _ in $(seq 1 10); do
             if redis_ping; then
                 if [[ -n "${REDIS_PASSWORD:-}" ]]; then
-                    printf 'redis://:%s@127.0.0.1:6379/0' "$REDIS_PASSWORD"
+                    printf 'redis://:%s@127.0.0.1:%s/0' "$REDIS_PASSWORD" "$REDIS_PORT"
                 else
-                    printf 'redis://127.0.0.1:6379/0'
+                    printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
                 fi
                 return 0
             fi
@@ -158,9 +242,6 @@ create_local_database() {
     hba=$(runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SHOW hba_file')
     [[ -f "$hba" ]] || fail "PostgreSQL HBA file not found: $hba"
 
-    # FIX(P0): 原来用 head -n 1 判断，pg_hba.conf 顶部通常是大段注释，
-    # 必然插入，且不检查全文是否已有该规则，可能产生重复。
-    # 改为全文精确匹配，并将规则插入到首条非注释规则之前。
     hba_rule='host lagran lagran 127.0.0.1/32 scram-sha-256'
     if ! grep -qxF "$hba_rule" "$hba"; then
         [[ -e "${hba}.lagran-backup" ]] || cp -a "$hba" "${hba}.lagran-backup"
@@ -175,7 +256,6 @@ create_local_database() {
         chown --reference="$hba" "$tmp"
         chmod --reference="$hba" "$tmp"
         mv -f "$tmp" "$hba"
-        # FIX(P1): 检查 restart 返回值，避免服务没起来却在 TCP 认证失败处报误导性错误。
         "$SYSTEMCTL" restart postgresql.service \
             || fail 'failed to restart PostgreSQL after updating pg_hba.conf; check journalctl -u postgresql'
     fi
@@ -195,7 +275,6 @@ write_config() {
             printf '%s\n' "$line" >> "$tmp"
             continue
         fi
-        # FIX(P1): 非注释且不含 "=" 的行原样保留，避免被写成 "原行=\"原行\"" 破坏模板格式。
         if [[ "$line" != *=* ]]; then
             printf '%s\n' "$line" >> "$tmp"
             continue
@@ -216,6 +295,7 @@ write_config() {
         esac
         printf '%s="%s"\n' "$key" "$(quote_value "$value")" >> "$tmp"
     done < "$TEMPLATE"
+    # 配置文件：root 拥有（可写），lagran-control 组只读。服务用户主组即 lagran-control。
     chown root:lagran-control "$tmp"
     chmod 0640 "$tmp"
     mv -f "$tmp" "$CONF_FILE"
@@ -232,12 +312,13 @@ install_update_helper() {
     [[ -x /usr/bin/lagran-update ]] || fail 'missing packaged /usr/bin/lagran-update'
     install -d -o root -g root -m 0755 /etc/lagran
     tmp=$(mktemp /etc/lagran/update.env.XXXXXX)
+    # 数据与状态路径迁到服务私有目录 /var/lib/lagran/control。
     cat > "$tmp" <<EOF
 LAGRAN_PREFIX=/usr
-LAGRAN_DATA_DIR=/var/lib/lagran
+LAGRAN_DATA_DIR=/var/lib/lagran/control
 LAGRAN_UPDATE_REPO=$repo
-LAGRAN_UPDATE_REQUEST_PATH=/var/lib/lagran/update.request
-LAGRAN_UPDATE_STATUS_PATH=/var/lib/lagran/update.status
+LAGRAN_UPDATE_REQUEST_PATH=/var/lib/lagran/control/update.request
+LAGRAN_UPDATE_STATUS_PATH=/var/lib/lagran/control/update.status
 LAGRAN_UPDATE_BINARIES=lagran-control
 EOF
     chown root:root "$tmp"
@@ -248,17 +329,21 @@ EOF
             case "$key" in
                 LAGRAN_UPDATE_HELPER) value=/usr/bin/lagran-update ;;
                 LAGRAN_UPDATE_REPO) value=$repo ;;
-                LAGRAN_UPDATE_REQUEST_PATH) value=/var/lib/lagran/update.request ;;
-                LAGRAN_UPDATE_STATUS_PATH) value=/var/lib/lagran/update.status ;;
+                LAGRAN_UPDATE_REQUEST_PATH) value=/var/lib/lagran/control/update.request ;;
+                LAGRAN_UPDATE_STATUS_PATH) value=/var/lib/lagran/control/update.status ;;
             esac
             sed -i "/^${key}=/d" "$CONF_FILE"
             printf '%s="%s"\n' "$key" "$value" >> "$CONF_FILE"
         done
+        # The helper runs as root. Its request/status files must be creatable in
+        # the service-private directory while that directory remains non-writable
+        # to other service accounts.
+        chown root:lagran-control "$STATE_DIR"
+        chmod 0770 "$STATE_DIR"
         chown root:lagran-control "$CONF_FILE"
         chmod 0640 "$CONF_FILE"
     fi
     "$SYSTEMCTL" daemon-reload
-    # FIX(P2): 升级路径中 unit 暂时缺失或 systemd 未就绪时，不要因 set -e 直接中断升级。
     "$SYSTEMCTL" enable --now lagran-update.path \
         || printf 'lagran-control package: warning: could not enable lagran-update.path\n' >&2
 }
@@ -271,6 +356,10 @@ service_close_bootstrap() {
 
 ensure_accounts
 
+if [[ ! -f "$MARKER" || ! -f "$CONF_FILE" ]]; then
+    preflight_standard_ports
+fi
+
 if [[ -f "$MARKER" && -f "$CONF_FILE" ]]; then
     install_update_helper
     service_reload
@@ -282,7 +371,8 @@ fi
 ensure_services
 PG_PASSWORD=$(openssl rand -hex 32)
 create_local_database "$PG_PASSWORD"
-DATABASE_URL="postgres://lagran:${PG_PASSWORD}@127.0.0.1:5432/lagran"
+# 使用 preflight 检测到的实际端口，避免硬编码 5432 与漂移后的集群端口不一致。
+DATABASE_URL="postgres://lagran:${PG_PASSWORD}@127.0.0.1:${PG_PORT}/lagran"
 REDIS_URL=$(configure_redis)
 ADMIN_USER=admin@lagrancdn.com
 ADMIN_PASS="Lgrn-$(openssl rand -hex 20)Z9"
@@ -301,8 +391,6 @@ write_config "$BOOTSTRAP_BIND" true false
 service_reload
 "$SYSTEMCTL" enable lagran-control.service
 if ! "$SYSTEMCTL" start lagran-control.service; then
-    # FIX(P1): service_close_bootstrap 内部 restart 若失败，set -e 会直接退出，
-    # 外层 fail 永远不执行。加 || true 保证自定义提示能打印出来。
     service_close_bootstrap || true
     fail 'could not start lagran-control; check journalctl -u lagran-control'
 fi
@@ -349,7 +437,6 @@ if (( ready )); then
         code=$("$CURL" -sS --connect-timeout 3 --max-time 20 -o "$response_file" -w '%{http_code}' \
             -H 'Content-Type: application/json' --data-binary "$payload" "http://127.0.0.1:$PORT/api/v1/auth/login" || true)
         response=$(cat "$response_file")
-        # FIX(P2): admin 已存在但密码不匹配时给出明确提示，而不是只报 admin bootstrap failed。
         if [[ "$code" != 200 && "$code" != 201 ]]; then
             printf 'lagran-control package: warning: admin %s already exists but login failed (HTTP %s); existing admin credentials are retained. Reset the admin password in the database if needed.\n' "$ADMIN_EMAIL" "$code" >&2
         fi
@@ -367,10 +454,10 @@ if (( ! admin_created )); then
     unset ADMIN_PASS PG_PASSWORD
     fail 'admin bootstrap failed; registration was disabled and the service is bound to CONTROL_BIND. Check the database, credentials, and journalctl -u lagran-control'
 fi
+# MARKER 放在服务私有数据目录下，root 拥有、0600，服务用户不需要读它。
 install -o root -g root -m 0600 /dev/null "$MARKER"
 
 local_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
-# FIX(P2): 根据实际绑定地址给出合理的访问 URL，并提示如何对外暴露。
 bind_host=${FINAL_BIND%:*}
 if [[ -n "${CONTROL_PUBLIC_URL:-}" ]]; then
     control_url=${CONTROL_PUBLIC_URL%/}
@@ -386,9 +473,9 @@ printf '\nLagran Control installation complete\n'
 printf '  Control URL : %s\n' "$control_url"
 printf '  Admin user  : %s\n' "$ADMIN_EMAIL"
 printf '  Admin pass  : %s\n' "$ADMIN_PASS"
-printf '  Database    : local PostgreSQL (database lagran)\n'
+printf '  Database    : local PostgreSQL (database lagran, port %s)\n' "$PG_PORT"
 if [[ -n "$REDIS_URL" ]]; then
-    printf '  Redis       : local Redis (127.0.0.1:6379)\n'
+    printf '  Redis       : local Redis (127.0.0.1:%s)\n' "$REDIS_PORT"
 else
     printf '  Redis       : unavailable; built-in fallbacks are active\n'
 fi
