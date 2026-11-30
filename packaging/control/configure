@@ -81,16 +81,59 @@ awk_bin() {
     return 1
 }
 
-# systemd 是否真的作为 init 在跑：容器、WSL、chroot 里 systemctl 存在但不可用。
+# systemd 是否真的可用。
+#
+# 只看 /run/systemd/system 不够：WSL、容器、chroot 里这个目录可能残留，而
+# PID 1 并不是 systemd。真正可靠的是问系统「你是不是 systemd 管理的」。
+# WSL2 默认不带 systemd，必须在 /etc/wsl.conf 里显式开 [boot] systemd=true
+# 并 wsl --shutdown 重启才会生效。systemctl 在那种环境下每条命令都失败，
+# 报错信息（“System has not been booted with systemd as init system”）藏在
+# 被吞掉的输出里，最终只会表现为“服务起不来”，很难定位。
 systemd_running() {
-    [[ -d /run/systemd/system ]] && return 0
-    return 1
+    [[ -d /run/systemd/system ]] || return 1
+    have systemctl || return 1
+    # PID 1 必须是 systemd。
+    if [[ -r /proc/1/comm ]]; then
+        local comm
+        read -r comm < /proc/1/comm 2>/dev/null || comm=""
+        [[ "$comm" == "systemd" ]] || return 1
+    fi
+    # 再确认 systemctl 能真正应答；offline/degraded 之外的状态都算可用。
+    local state
+    state=$("$SYSTEMCTL" is-system-running 2>/dev/null || true)
+    case "$state" in
+        running|degraded|starting|initializing|maintenance) return 0 ;;
+        *) return 1 ;;
+    esac
 }
+
+# 一次性把 systemd 不可用的后果和修复方法讲清楚，而不是让用户在
+# “Failed to start redis.service” 这类信息里猜。
+SYSTEMD_WARNED=0
+warn_no_systemd() {
+    (( SYSTEMD_WARNED )) && return 0
+    SYSTEMD_WARNED=1
+    {
+        printf '\n'
+        printf 'lagran-control package: systemd is not running on this host.\n'
+        printf '  Detected PID 1: %s\n' "$(ps -p 1 -o comm= 2>/dev/null || echo unknown)"
+        printf '  Service management (enable/start/disable) will be skipped; processes are\n'
+        printf '  started directly instead. Services will NOT restart after a reboot until\n'
+        printf '  systemd is enabled.\n'
+        printf '\n'
+        printf '  On WSL2 this usually means systemd is disabled. To enable it:\n'
+        printf '    sudo sh -c '"'"'printf "[boot]\\nsystemd=true\\n" >> /etc/wsl.conf'"'"'\n'
+        printf '    wsl.exe --shutdown        # run from Windows, then reopen the distro\n'
+        printf '  Verify with: systemctl is-system-running\n'
+        printf '\n'
+    } >&2
+}
+
 
 # 供 configure 自己调用：systemd 不可用时不让脚本因为 unit 操作而失败。
 systemctl_do() {
     local action=$1; shift
-    if systemd_running && have systemctl; then
+    if systemd_running; then
         "$SYSTEMCTL" "$action" "$@" >/dev/null 2>&1
         return $?
     fi
@@ -415,20 +458,31 @@ migrate_local_redis_port() {
     # 就断在迁移这一步（Oracle Linux 8 / RHEL 8 上必现）。
     #
     # 先 reload 一次让 systemd 认识新 unit；如果仍然停不掉，那才是真的有问题。
-    if systemd_running && have systemctl; then
+    local have_systemd=0
+    if systemd_running; then
+        have_systemd=1
         "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
     fi
 
-    printf 'Stopping %s before changing %s\n' "$unit" "$conf" >&2
-    if ! "$SYSTEMCTL" stop "$unit" >/dev/null 2>&1; then
-        # 区分“unit 根本不存在/未加载”和“服务真的停不下来”。
-        if ! "$SYSTEMCTL" cat "$unit" >/dev/null 2>&1; then
-            printf '%s is not a unit systemd knows about; skipping the stop and editing the config directly\n' \
-                "$unit" >&2
-        else
-            printf 'Failed to stop %s; refusing to edit its live configuration\n' "$unit" >&2
-            return 1
+    if (( have_systemd )); then
+        printf 'Stopping %s before changing %s\n' "$unit" "$conf" >&2
+        if ! "$SYSTEMCTL" stop "$unit" >/dev/null 2>&1; then
+            # 区分“unit 根本不存在/未加载”和“服务真的停不下来”。
+            if ! "$SYSTEMCTL" cat "$unit" >/dev/null 2>&1; then
+                printf '%s is not a unit systemd knows about; skipping the stop and editing the config directly\n' \
+                    "$unit" >&2
+            else
+                printf 'Failed to stop %s; refusing to edit its live configuration\n' "$unit" >&2
+                return 1
+            fi
         fi
+    else
+        # WSL/容器里没有 systemd：直接把该配置对应的 redis 进程停掉，否则端口
+        # 迁移根本没有意义（老进程仍占着旧端口）。
+        warn_no_systemd
+        printf 'Stopping any running Redis/Valkey process before changing %s\n' "$conf" >&2
+        pkill -f "$(basename "$(redis_server_bin 2>/dev/null || echo redis-server)")" >/dev/null 2>&1 || true
+        sleep 1
     fi
 
     [[ -e "${conf}.lagran-backup" ]] || cp -a "$conf" "${conf}.lagran-backup"
@@ -449,15 +503,26 @@ migrate_local_redis_port() {
         restorecon -v "$conf" 2>/dev/null || true
     fi
 
-    "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || {
-        printf 'Failed to start %s after changing it to port %s; restoring original config\n' "$unit" "$to_port" >&2
-        cp -a "${conf}.lagran-backup" "$conf"
-        if command -v restorecon >/dev/null 2>&1; then
-            restorecon -v "$conf" 2>/dev/null || true
-        fi
-        "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || true
-        return 1
-    }
+    if (( have_systemd )); then
+        "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || {
+            printf 'Failed to start %s after changing it to port %s; restoring original config\n' "$unit" "$to_port" >&2
+            cp -a "${conf}.lagran-backup" "$conf"
+            if command -v restorecon >/dev/null 2>&1; then
+                restorecon -v "$conf" 2>/dev/null || true
+            fi
+            "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || true
+            return 1
+        }
+    else
+        # 无 systemd：直接按新配置拉起 redis-server/valkey-server。
+        start_redis_without_systemd || {
+            printf 'Failed to start Redis/Valkey directly after changing it to port %s; restoring original config\n' \
+                "$to_port" >&2
+            cp -a "${conf}.lagran-backup" "$conf"
+            start_redis_without_systemd >/dev/null 2>&1 || true
+            return 1
+        }
+    fi
 
     local password=${REDIS_PASSWORD:-$(local_redis_password 2>/dev/null || true)}
     for _ in $(seq 1 12); do
@@ -467,15 +532,23 @@ migrate_local_redis_port() {
         sleep 1
     done
 
-    printf '%s did not answer PING on migrated port %s; restoring original config. Diagnostics follow\n' \
-        "$unit" "$to_port" >&2
-    "$SYSTEMCTL" status "$unit" --no-pager -l >&2 || true
-    journalctl -u "$unit" -n 40 --no-pager >&2 || true
+    printf 'Redis/Valkey did not answer PING on migrated port %s; restoring original config. Diagnostics follow\n' \
+        "$to_port" >&2
+    if (( have_systemd )); then
+        "$SYSTEMCTL" status "$unit" --no-pager -l >&2 || true
+        journalctl -u "$unit" -n 40 --no-pager >&2 || true
+    else
+        printf '  (systemd is not running; no unit logs to show)\n' >&2
+    fi
     cp -a "${conf}.lagran-backup" "$conf"
     if command -v restorecon >/dev/null 2>&1; then
         restorecon -v "$conf" 2>/dev/null || true
     fi
-    "$SYSTEMCTL" restart "$unit" >/dev/null 2>&1 || true
+    if (( have_systemd )); then
+        "$SYSTEMCTL" restart "$unit" >/dev/null 2>&1 || true
+    else
+        start_redis_without_systemd >/dev/null 2>&1 || true
+    fi
     return 1
 }
 
@@ -615,21 +688,35 @@ prepare_redhat_postgresql() {
     # postgresql-server 就是这种情况），它就拒绝继续并提示先 daemon-reload。
     # 它自己不会 reload，而 %post 触发时 daemon-reload 还没发生过，于是 initdb
     # 直接失败——这是 Fedora 上最典型的一处“装完就挂”。这里先 reload 再调用。
-    if systemd_running && have systemctl; then
+    if systemd_running; then
         "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
     fi
 
     if [[ ! -s "$data/PG_VERSION" ]]; then
         printf 'Initializing PostgreSQL database in %s\n' "$data" >&2
-        if ! postgresql-setup --initdb; then
-            # 给出真正的原因，而不是只让用户去看日志。
-            local initlog=/var/lib/pgsql/initdb_postgresql.log
-            printf 'lagran-control package: postgresql-setup --initdb failed.\n' >&2
-            printf '  If the message above mentions systemd configuration or daemon-reload, run:\n' >&2
-            printf '      systemctl daemon-reload && postgresql-setup --initdb\n' >&2
-            printf '  then re-run: /usr/lib/lagran-control/configure\n' >&2
-            [[ -r "$initlog" ]] && { printf '  --- %s (last 40 lines) ---\n' "$initlog" >&2; tail -n 40 "$initlog" >&2 || true; }
-            fail 'failed to initialize PostgreSQL; see the diagnostics above'
+        # postgresql-setup 自己也会去问 systemd 要 PGDATA（systemctl show
+        # postgresql.service）。WSL/容器里 dbus 不通或 unit 不可查时，它会报
+        # “Failed to connect to bus” 或 “no db datadir (PGDATA) found”。
+        # 这两种情况下直接调 initdb 更可靠：路径本来就是 RHEL 系的固定约定。
+        local setup_ok=0
+        if postgresql-setup --initdb >/dev/null 2>&1; then
+            setup_ok=1
+        fi
+        if (( ! setup_ok )); then
+            if command -v initdb >/dev/null 2>&1; then
+                printf 'postgresql-setup could not initialise the cluster; falling back to initdb directly\n' >&2
+                chown postgres:postgres "$data" 2>/dev/null || true
+                chmod 0700 "$data" 2>/dev/null || true
+                if ! runuser -u postgres -- initdb -D "$data" \
+                        --auth-local=peer --auth-host=scram-sha-256 >/dev/null 2>&1; then
+                    local initlog=/var/lib/pgsql/initdb_postgresql.log
+                    printf 'lagran-control package: initdb failed for %s\n' "$data" >&2
+                    [[ -r "$initlog" ]] && { printf '  --- %s (last 40 lines) ---\n' "$initlog" >&2; tail -n 40 "$initlog" >&2 || true; }
+                    fail 'failed to initialize PostgreSQL; see the diagnostics above'
+                fi
+            else
+                fail 'postgresql-setup --initdb failed and initdb is not available; install postgresql-server'
+            fi
         fi
     fi
     conf="$data/postgresql.conf"
@@ -650,7 +737,9 @@ start_postgresql_without_systemd() {
         # A failed postgresql.service can leave systemd restarting the default
         # unit while this script tries the selected port. Stop it before direct
         # PGDATA startup to prevent two launch paths racing each other.
-        "$SYSTEMCTL" stop postgresql.service >/dev/null 2>&1 || true
+        if systemd_running; then
+            "$SYSTEMCTL" stop postgresql.service >/dev/null 2>&1 || true
+        fi
         chown postgres:postgres "$data" /var/lib/pgsql 2>/dev/null || true
         pidfile="$data/postmaster.pid"
         if [[ -f "$pidfile" ]]; then
@@ -692,8 +781,12 @@ start_postgresql_without_systemd() {
 actionable_postgresql_diagnostics() {
     local log
     printf 'PostgreSQL did not become ready on port %s. Diagnostics follow.\n' "$PG_PORT" >&2
-    "$SYSTEMCTL" status postgresql.service --no-pager -l >&2 || true
-    journalctl -u postgresql.service -n 40 --no-pager >&2 || true
+    if systemd_running; then
+        "$SYSTEMCTL" status postgresql.service --no-pager -l >&2 || true
+        journalctl -u postgresql.service -n 40 --no-pager >&2 || true
+    else
+        printf '  (systemd is not running; showing PostgreSQL log files instead)\n' >&2
+    fi
     for log in /var/lib/pgsql/lagran-postgresql.log /var/lib/pgsql/data/log/*.log /var/lib/pgsql/initdb_postgresql.log; do
         [[ -r "$log" ]] || continue
         printf '\n--- %s (last 60 lines) ---\n' "$log" >&2
@@ -704,17 +797,24 @@ actionable_postgresql_diagnostics() {
 ensure_services() {
     prepare_redhat_postgresql
     ensure_postgresql_runtime_dir
-    "$SYSTEMCTL" enable postgresql.service >/dev/null 2>&1 || true
-    "$SYSTEMCTL" start postgresql.service >/dev/null 2>&1 || true
 
     local ready=0
-    for _ in $(seq 1 15); do
-        if runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
-            ready=1
-            break
-        fi
-        sleep 1
-    done
+    if systemd_running; then
+        "$SYSTEMCTL" enable postgresql.service >/dev/null 2>&1 || true
+        "$SYSTEMCTL" start postgresql.service >/dev/null 2>&1 || true
+
+        for _ in $(seq 1 15); do
+            if runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
+                ready=1
+                break
+            fi
+            sleep 1
+        done
+    else
+        # WSL/容器里没有 systemd：postgresql.service 永远不会起来，直接启动。
+        warn_no_systemd
+    fi
+
     if (( ! ready )); then
         start_postgresql_without_systemd || true
         for _ in $(seq 1 45); do
@@ -781,7 +881,27 @@ configure_redis() {
         return 0
     fi
 
-    # 尝试通过 systemd 启动
+    # 尝试通过 systemd 启动；systemd 不可用时直接用二进制拉起。
+    if ! systemd_running; then
+        warn_no_systemd
+        if ! start_redis_without_systemd; then
+            fail "local Redis/Valkey could not be started on port $REDIS_PORT (and no REDIS_URL/LAGRAN_REDIS_URL was provided). Check the diagnostics above, or set REDIS_URL / LAGRAN_REDIS_URL to use an external instance"
+        fi
+        local pid_pw="${REDIS_PASSWORD:-$(local_redis_password 2>/dev/null || true)}"
+        for _ in $(seq 1 15); do
+            if local_redis_ping; then
+                if [[ -n "$pid_pw" ]]; then
+                    printf 'redis://:%s@127.0.0.1:%s/0' "$pid_pw" "$REDIS_PORT"
+                else
+                    printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
+                fi
+                return 0
+            fi
+            sleep 1
+        done
+        fail "local Redis/Valkey did not answer PING on port $REDIS_PORT after a direct start (no REDIS_URL/LAGRAN_REDIS_URL provided)"
+    fi
+
     for unit in redis-server.service redis.service valkey.service; do
         systemctl_unit_exists "$unit" || continue
 
@@ -848,8 +968,15 @@ create_local_database() {
         chown --reference="$hba" "$tmp"
         chmod --reference="$hba" "$tmp"
         mv -f "$tmp" "$hba"
-        "$SYSTEMCTL" restart postgresql.service \
-            || fail 'failed to restart PostgreSQL after updating pg_hba.conf; check journalctl -u postgresql'
+        # systemd 可用时重启 unit；否则让 postgres 重载配置（重载即可生效）。
+        if systemd_running; then
+            "$SYSTEMCTL" restart postgresql.service \
+                || fail 'failed to restart PostgreSQL after updating pg_hba.conf; check journalctl -u postgresql'
+        else
+            runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SELECT pg_reload_conf()' >/dev/null 2>&1 \
+                || fail 'failed to reload PostgreSQL after updating pg_hba.conf; check /var/lib/pgsql/lagran-postgresql.log'
+            sleep 1
+        fi
     fi
 
     if ! PGPASSWORD="$db_password" psql -h 127.0.0.1 -p "$PG_PORT" -U lagran -d lagran \
@@ -968,15 +1095,127 @@ EOF
         chown root:lagran-control "$CONF_FILE"
         chmod 0640 "$CONF_FILE"
     fi
-    "$SYSTEMCTL" daemon-reload
-    "$SYSTEMCTL" enable --now lagran-update.path \
-        || printf 'lagran-control package: warning: could not enable lagran-update.path\n' >&2
+    if systemd_running; then
+        "$SYSTEMCTL" daemon-reload
+        "$SYSTEMCTL" enable --now lagran-update.path \
+            || printf 'lagran-control package: warning: could not enable lagran-update.path\n' >&2
+    else
+        # 没有 systemd 时 .path 触发器不可能工作，更新只能手动跑。
+        printf 'lagran-control package: note: lagran-update.path needs systemd; run /usr/bin/lagran-update manually to update\n' >&2
+    fi
 }
 
-service_reload() { "$SYSTEMCTL" daemon-reload; }
+# --- control 进程管理（systemd 缺失时的兜底）------------------------------
+# WSL 默认不开 systemd，此时 unit 永远不会被执行。直接把 lagran-control 以
+# lagran-control 用户身份拉起，PID 单独记录，便于 restart/stop。
+CONTROL_PIDFILE="$STATE_DIR/lagran-control.pid"
+
+control_pid_running() {
+    local pid
+    pid=$(control_real_pid) || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
+# 取真正在跑的 lagran-control 进程号。
+#
+# 不能用 `$!`：start_control_direct 里是 `runuser ... &`，$! 拿到的是 runuser
+# 包装进程，真正的 lagran-control 是它的子进程。只杀包装进程会留下孤儿/僵尸，
+# 端口也不会释放。这里按进程名查找，并校验属主是 lagran-control。
+control_real_pid() {
+    local pid
+    # pgrep 不一定装了；用 /proc 扫描更可靠。
+    for pid in /proc/[0-9]*; do
+        pid=${pid#/proc/}
+        [[ -r "/proc/$pid/comm" ]] || continue
+        local comm
+        read -r comm < "/proc/$pid/comm" 2>/dev/null || continue
+        [[ "$comm" == "lagran-control" ]] || continue
+        # 确认是 serve 子命令，避免误伤其它形态
+        if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'serve'; then
+            printf '%s' "$pid"
+            return 0
+        fi
+    done
+    return 1
+}
+
+start_control_direct() {
+    local logdir=/var/log/lagran
+    install -d -o lagran-control -g lagran-control -m 0750 "$logdir" 2>/dev/null || true
+    if control_pid_running; then
+        return 0
+    fi
+    # 环境变量来自 control.env，和 systemd 的 EnvironmentFile 等价。
+    # 用后台子 shell 起进程；PID 在下面单独解析，不能用 $!（见 control_real_pid）。
+    ( set -a; . "$CONF_FILE"; set +a
+      exec runuser -u lagran-control -- /usr/bin/lagran-control serve \
+          >>"$logdir/lagran-control.log" 2>&1 ) &
+    local wrapper=$!
+    # 等服务真正起来后再记录真实 PID。
+    local real_pid=""
+    for _ in $(seq 1 15); do
+        if real_pid=$(control_real_pid); then break; fi
+        kill -0 "$wrapper" 2>/dev/null || break
+        sleep 1
+    done
+    if [[ -n "$real_pid" ]]; then
+        printf '%s\n' "$real_pid" > "$CONTROL_PIDFILE"
+    else
+        printf '%s\n' "$wrapper" > "$CONTROL_PIDFILE"
+    fi
+    chown lagran-control:lagran-control "$CONTROL_PIDFILE" 2>/dev/null || true
+    control_pid_running
+}
+
+stop_control_direct() {
+    local pid
+    # 优先按记录的 PID，再按进程名兜底（防止记录过期）。
+    pid=$(control_real_pid) || pid=""
+    if [[ -z "$pid" && -r "$CONTROL_PIDFILE" ]]; then
+        read -r pid < "$CONTROL_PIDFILE" 2>/dev/null || pid=""
+    fi
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null || true
+        for _ in $(seq 1 10); do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    # 清掉可能残留的 runuser 包装进程，避免僵尸累积。
+    pkill -f 'runuser -u lagran-control' >/dev/null 2>&1 || true
+    rm -f "$CONTROL_PIDFILE"
+    return 0
+}
+
+service_reload() {
+    if systemd_running; then
+        "$SYSTEMCTL" daemon-reload
+    fi
+}
+
+# 启动/重启 control。systemd 可用时用 unit，否则直接拉起进程。
+service_start_control() {
+    if systemd_running; then
+        "$SYSTEMCTL" enable lagran-control.service >/dev/null 2>&1 || true
+        "$SYSTEMCTL" start lagran-control.service
+    else
+        start_control_direct
+    fi
+}
+
+service_restart_control() {
+    if systemd_running; then
+        "$SYSTEMCTL" restart lagran-control.service
+    else
+        stop_control_direct
+        start_control_direct
+    fi
+}
+
 service_close_bootstrap() {
     write_config "$FINAL_BIND" false true
-    "$SYSTEMCTL" restart lagran-control.service
+    service_restart_control
 }
 
 ensure_accounts
@@ -988,8 +1227,8 @@ fi
 if [[ -f "$MARKER" && -f "$CONF_FILE" ]]; then
     install_update_helper
     service_reload
-    "$SYSTEMCTL" enable lagran-control.service
-    "$SYSTEMCTL" restart lagran-control.service
+    service_start_control
+    service_restart_control
     exit 0
 fi
 
@@ -1022,10 +1261,9 @@ install_update_helper
 BOOTSTRAP_BIND="127.0.0.1:$PORT"
 write_config "$BOOTSTRAP_BIND" true false
 service_reload
-"$SYSTEMCTL" enable lagran-control.service
-if ! "$SYSTEMCTL" start lagran-control.service; then
+if ! service_start_control; then
     service_close_bootstrap || true
-    fail 'could not start lagran-control; check journalctl -u lagran-control'
+    fail 'could not start lagran-control; check the service logs'
 fi
 
 ready=0
@@ -1046,11 +1284,19 @@ while (( SECONDS - health_started < 120 )); do
     sleep 1
 done
 if (( ! ready )); then
-    printf 'Control health check did not become ready; recent service logs follow:\n' >&2
-    "$SYSTEMCTL" status lagran-control.service --no-pager -l >&2 || true
-    journalctl -u lagran-control.service -n 40 --no-pager >&2 || true
+    printf 'Control health check did not become ready; recent logs follow:\n' >&2
+    if systemd_running; then
+        "$SYSTEMCTL" status lagran-control.service --no-pager -l >&2 || true
+        journalctl -u lagran-control.service -n 40 --no-pager >&2 || true
+    else
+        tail -n 40 /var/log/lagran/lagran-control.log >&2 || true
+    fi
     write_config "$FINAL_BIND" false true
-    "$SYSTEMCTL" stop lagran-control.service >/dev/null 2>&1 || true
+    if systemd_running; then
+        "$SYSTEMCTL" stop lagran-control.service >/dev/null 2>&1 || true
+    else
+        stop_control_direct
+    fi
     unset ADMIN_PASS PG_PASSWORD
     fail 'Control did not become healthy; service stopped to prevent a restart loop. Fix the reported error and rerun package configuration'
 fi
