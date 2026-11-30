@@ -187,25 +187,50 @@ migrate_local_pg_cluster_port() {
 }
 
 # ---------------------------------------------------------------------------
-# Redis 端口辅助：区分本地 redis-server 和外部进程（例如 docker 容器）
+# Redis 端口辅助：区分本地 redis-server / valkey 和外部进程（例如 docker 容器）
 # ---------------------------------------------------------------------------
 port_served_by_local_redis() {
     local port=$1
     command -v ss >/dev/null 2>&1 || return 1
-    ss -H -ltnp "sport = :$port" 2>/dev/null | grep -qE 'users:\(\("redis-server"'
+    # 同时支持 redis-server、valkey-server、valkey
+    ss -H -ltnp "sport = :$port" 2>/dev/null | \
+        grep -qE 'users:\(\("(redis-server|valkey-server|valkey)"'
+}
+
+local_redis_config_file() {
+    if [[ -f /etc/redis/redis.conf ]]; then
+        printf '%s' /etc/redis/redis.conf
+    elif [[ -f /etc/valkey/valkey.conf ]]; then
+        printf '%s' /etc/valkey/valkey.conf
+    else
+        return 1
+    fi
+}
+
+local_redis_service() {
+    local conf=${1:-$(local_redis_config_file 2>/dev/null || true)}
+    local unit
+    if [[ "$conf" == /etc/valkey/* ]]; then
+        for unit in valkey.service redis.service redis-server.service; do
+            systemctl_unit_exists "$unit" && { printf '%s' "$unit"; return 0; }
+        done
+    else
+        for unit in redis-server.service redis.service valkey.service; do
+            systemctl_unit_exists "$unit" && { printf '%s' "$unit"; return 0; }
+        done
+    fi
+    return 1
 }
 
 local_redis_config_port() {
-    local conf=/etc/redis/redis.conf
-    [[ -f "$conf" ]] || conf=/etc/valkey/valkey.conf
-    [[ -f "$conf" ]] || return 1
+    local conf
+    conf=$(local_redis_config_file) || return 1
     awk '$1 == "port" && $2 ~ /^[0-9]+$/ && !seen { print $2; seen = 1 }' "$conf"
 }
 
 local_redis_password() {
-    local conf=/etc/redis/redis.conf
-    [[ -f "$conf" ]] || conf=/etc/valkey/valkey.conf
-    [[ -f "$conf" ]] || return 1
+    local conf
+    conf=$(local_redis_config_file) || return 1
     awk '
         $1 == "requirepass" && $2 != "" && !seen {
             v = $2
@@ -226,28 +251,65 @@ find_free_redis_port() {
 }
 
 migrate_local_redis_port() {
-    local from_port=$1 to_port=$2 conf=/etc/redis/redis.conf tmp unit found=0
-    [[ -f "$conf" ]] || return 1
-    for unit in redis-server.service redis.service valkey.service; do
-        if systemctl_unit_exists "$unit"; then
-            "$SYSTEMCTL" stop "$unit" >/dev/null 2>&1 || true
-            found=1
-            break
-        fi
-    done
+    local from_port=$1 to_port=$2 conf tmp unit
+    conf=$(local_redis_config_file) || return 1
+    unit=$(local_redis_service "$conf") || {
+        printf 'No Redis/Valkey systemd unit found for %s\n' "$conf" >&2
+        return 1
+    }
+
+    printf 'Stopping %s before changing %s\n' "$unit" "$conf" >&2
+    "$SYSTEMCTL" stop "$unit" >/dev/null 2>&1 || {
+        printf 'Failed to stop %s; refusing to edit its live configuration\n' "$unit" >&2
+        return 1
+    }
+
+    [[ -e "${conf}.lagran-backup" ]] || cp -a "$conf" "${conf}.lagran-backup"
     tmp=$(mktemp "${conf}.XXXXXX")
-    sed -E "s/^([[:space:]]*)port[[:space:]]+[0-9]+/\1port $to_port/" "$conf" > "$tmp"
+    if grep -Eq '^[[:space:]]*port[[:space:]]+[0-9]+' "$conf"; then
+        sed -E "s/^([[:space:]]*)port[[:space:]]+[0-9]+/\1port $to_port/" "$conf" > "$tmp"
+    else
+        # 有些发行版默认端口是隐式的，主动写入明确端口
+        cat "$conf" > "$tmp"
+        printf '\nport %s\n' "$to_port" >> "$tmp"
+    fi
     chown --reference="$conf" "$tmp"
     chmod --reference="$conf" "$tmp"
     mv -f "$tmp" "$conf"
-    if (( found )); then
-        for unit in redis-server.service redis.service valkey.service; do
-            if systemctl_unit_exists "$unit"; then
-                "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || true
-                break
-            fi
-        done
+
+    # Fedora SELinux 恢复上下文
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -v "$conf" 2>/dev/null || true
     fi
+
+    "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || {
+        printf 'Failed to start %s after changing it to port %s; restoring original config\n' "$unit" "$to_port" >&2
+        cp -a "${conf}.lagran-backup" "$conf"
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -v "$conf" 2>/dev/null || true
+        fi
+        "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || true
+        return 1
+    }
+
+    local password=${REDIS_PASSWORD:-$(local_redis_password 2>/dev/null || true)}
+    for _ in $(seq 1 12); do
+        if redis_ping_at "$to_port" "$password"; then
+            return 0
+        fi
+        sleep 1
+    done
+
+    printf '%s did not answer PING on migrated port %s; restoring original config. Diagnostics follow\n' \
+        "$unit" "$to_port" >&2
+    "$SYSTEMCTL" status "$unit" --no-pager -l >&2 || true
+    journalctl -u "$unit" -n 40 --no-pager >&2 || true
+    cp -a "${conf}.lagran-backup" "$conf"
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -v "$conf" 2>/dev/null || true
+    fi
+    "$SYSTEMCTL" restart "$unit" >/dev/null 2>&1 || true
+    return 1
 }
 
 redis_ping_at() {
@@ -300,7 +362,8 @@ preflight_standard_ports() {
                 new_port=$(find_free_pg_port $((PG_PORT + 1))) || \
                     fail "local PostgreSQL is configured on port $PG_PORT (held by a non-local process) and no free port was found; set LAGRAN_PG_PORT or LAGRAN_DATABASE_URL"
             fi
-            printf 'Local PostgreSQL cluster is configured on port %s, but that port is held by another process (e.g. docker). Migrating local cluster to port %s\n' "$PG_PORT" "$new_port" >&2
+            printf 'Local PostgreSQL cluster is configured on port %s, but that port is held by another process (e.g. docker). Migrating local cluster to port %s\n' \
+                "$PG_PORT" "$new_port" >&2
             migrate_local_pg_cluster_port "$PG_PORT" "$new_port" || \
                 fail "failed to migrate local PostgreSQL cluster from $PG_PORT to $new_port; set LAGRAN_PG_PORT or LAGRAN_DATABASE_URL"
             PG_PORT=$new_port
@@ -328,7 +391,7 @@ preflight_standard_ports() {
     if local_redis_port=$(local_redis_config_port 2>/dev/null); then
         REDIS_PORT=$local_redis_port
         if port_served_by_local_redis "$REDIS_PORT" && local_redis_ping; then
-            printf 'Using local Redis on port %s (online)\n' "$REDIS_PORT" >&2
+            printf 'Using local Redis/Valkey on port %s (online)\n' "$REDIS_PORT" >&2
         elif port_listener "$REDIS_PORT"; then
             if [[ -n "${LAGRAN_REDIS_PORT:-}" ]]; then
                 new_redis_port=$LAGRAN_REDIS_PORT
@@ -336,12 +399,13 @@ preflight_standard_ports() {
                 new_redis_port=$(find_free_redis_port $((REDIS_PORT + 1))) || \
                     fail "local Redis is configured on port $REDIS_PORT (held by a non-local process) and no free port was found; set LAGRAN_REDIS_PORT or REDIS_URL"
             fi
-            printf 'Local Redis is configured on port %s, but that port is held by another process (e.g. docker). Migrating local Redis to port %s\n' "$REDIS_PORT" "$new_redis_port" >&2
+            printf 'Local Redis/Valkey is configured on port %s, but that port is held by another process (e.g. docker). Migrating to port %s\n' \
+                "$REDIS_PORT" "$new_redis_port" >&2
             migrate_local_redis_port "$REDIS_PORT" "$new_redis_port" || \
                 fail "failed to migrate local Redis from $REDIS_PORT to $new_redis_port; set LAGRAN_REDIS_PORT or REDIS_URL"
             REDIS_PORT=$new_redis_port
         else
-            printf 'Using local Redis on port %s (configured, not yet running)\n' "$REDIS_PORT" >&2
+            printf 'Using local Redis/Valkey on port %s (configured, not yet running)\n' "$REDIS_PORT" >&2
         fi
     elif [[ -n "${LAGRAN_REDIS_PORT:-}" ]]; then
         REDIS_PORT=$LAGRAN_REDIS_PORT
@@ -350,16 +414,33 @@ preflight_standard_ports() {
         REDIS_PORT=$(find_free_redis_port 6379) || \
             fail "no free Redis port in 6379-6479; set LAGRAN_REDIS_PORT or REDIS_URL"
         if [[ "$REDIS_PORT" == "6379" ]]; then
-            printf 'No local Redis configured; will use port 6379\n' >&2
+            printf 'No local Redis/Valkey configuration found; will attempt to start on port 6379\n' >&2
         else
-            printf 'Port 6379 is held by another process (e.g. docker); will use port %s for local Redis\n' "$REDIS_PORT" >&2
+            printf 'Port 6379 is held by another process; will attempt to start local Redis/Valkey on port %s\n' "$REDIS_PORT" >&2
         fi
     fi
+}
+
+ensure_postgresql_runtime_dir() {
+    local dir
+    for dir in /var/run/postgresql /run/postgresql; do
+        if [[ ! -d "$dir" ]]; then
+            install -d -o postgres -g postgres -m 0755 "$dir" 2>/dev/null || {
+                mkdir -p "$dir"
+                chown postgres:postgres "$dir"
+                chmod 755 "$dir"
+            }
+        else
+            chown postgres:postgres "$dir" 2>/dev/null || true
+            chmod 755 "$dir" 2>/dev/null || true
+        fi
+    done
 }
 
 prepare_redhat_postgresql() {
     local data=/var/lib/pgsql/data conf
     command -v postgresql-setup >/dev/null 2>&1 || return 0
+    ensure_postgresql_runtime_dir
     if [[ ! -s "$data/PG_VERSION" ]]; then
         printf 'Initializing PostgreSQL database in %s\n' "$data" >&2
         postgresql-setup --initdb || fail 'failed to initialize PostgreSQL; check /var/lib/pgsql/initdb_postgresql.log'
@@ -374,15 +455,35 @@ prepare_redhat_postgresql() {
 }
 
 start_postgresql_without_systemd() {
-    local cluster_line version name port status log=/var/lib/pgsql/lagran-postgresql.log
-    # Fedora/RHEL uses one PGDATA tree instead of Debian clusters. Bypass the
-    # generic unit when it cannot start (common in WSL or when PGDATA is not
-    # exported correctly) and start the selected instance directly.
-    if [[ -s /var/lib/pgsql/data/PG_VERSION ]] && command -v pg_ctl >/dev/null 2>&1; then
+    local cluster_line version name port status
+    local data=/var/lib/pgsql/data log=/var/lib/pgsql/lagran-postgresql.log pidfile pid
+    # 确保 socket 目录存在
+    ensure_postgresql_runtime_dir
+    if [[ -s "$data/PG_VERSION" ]] && command -v pg_ctl >/dev/null 2>&1; then
+        # A failed postgresql.service can leave systemd restarting the default
+        # unit while this script tries the selected port. Stop it before direct
+        # PGDATA startup to prevent two launch paths racing each other.
         "$SYSTEMCTL" stop postgresql.service >/dev/null 2>&1 || true
-        chown postgres:postgres /var/lib/pgsql/data "$log" 2>/dev/null || true
-        runuser -u postgres -- pg_ctl -D /var/lib/pgsql/data \
-            -o "-p $PG_PORT" -l "$log" -w start || return 1
+        chown postgres:postgres "$data" /var/lib/pgsql 2>/dev/null || true
+        pidfile="$data/postmaster.pid"
+        if [[ -f "$pidfile" ]]; then
+            pid=$(head -n 1 "$pidfile" 2>/dev/null || true)
+            if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+                printf 'PostgreSQL process %s is still alive; refusing to remove %s\n' "$pid" "$pidfile" >&2
+                return 1
+            fi
+            rm -f "$pidfile"
+        fi
+        if ! runuser -u postgres -- pg_ctl -D "$data" \
+            -o "-p $PG_PORT" -l "$log" -w start; then
+            printf 'PostgreSQL direct startup failed; log %s follows:\n' "$log" >&2
+            if [[ -r "$log" ]]; then
+                tail -n 80 "$log" >&2 || true
+            else
+                printf '  PostgreSQL did not create the expected log file.\n' >&2
+            fi
+            return 1
+        fi
         return 0
     fi
     if command -v pg_ctlcluster >/dev/null 2>&1 && command -v pg_lsclusters >/dev/null 2>&1; then
@@ -401,11 +502,24 @@ start_postgresql_without_systemd() {
     return 1
 }
 
+actionable_postgresql_diagnostics() {
+    local log
+    printf 'PostgreSQL did not become ready on port %s. Diagnostics follow.\n' "$PG_PORT" >&2
+    "$SYSTEMCTL" status postgresql.service --no-pager -l >&2 || true
+    journalctl -u postgresql.service -n 40 --no-pager >&2 || true
+    for log in /var/lib/pgsql/lagran-postgresql.log /var/lib/pgsql/data/log/*.log /var/lib/pgsql/initdb_postgresql.log; do
+        [[ -r "$log" ]] || continue
+        printf '\n--- %s (last 60 lines) ---\n' "$log" >&2
+        tail -n 60 "$log" >&2 || true
+    done
+}
+
 ensure_services() {
     prepare_redhat_postgresql
-    "$SYSTEMCTL" enable --now postgresql.service >/dev/null 2>&1 || true
+    ensure_postgresql_runtime_dir
+    "$SYSTEMCTL" enable postgresql.service >/dev/null 2>&1 || true
+    "$SYSTEMCTL" start postgresql.service >/dev/null 2>&1 || true
 
-    # 只通过 unix socket 判断本地集群就绪，避免被同端口的 docker 容器误导。
     local ready=0
     for _ in $(seq 1 15); do
         if runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
@@ -424,23 +538,21 @@ ensure_services() {
             sleep 1
         done
     fi
-    (( ready )) || {
-        "$SYSTEMCTL" status postgresql.service --no-pager -l >&2 || true
-        journalctl -u postgresql.service -n 40 --no-pager >&2 || true
-        fail "PostgreSQL did not become ready on port $PG_PORT; if 5432 is held by docker, set LAGRAN_PG_PORT or LAGRAN_DATABASE_URL"
-    }
+    if (( ! ready )); then
+        actionable_postgresql_diagnostics
+        fail "PostgreSQL did not become ready on port $PG_PORT; resolve the logged cause, then rerun package configuration"
+    fi
 }
 
 start_redis_without_systemd() {
-    local config=/etc/redis/redis.conf conf_port
-    if [[ ! -f "$config" && -f /etc/valkey/valkey.conf ]]; then
-        config=/etc/valkey/valkey.conf
-    fi
+    local config conf_port
+    config=$(local_redis_config_file 2>/dev/null || true)
     if port_listener "$REDIS_PORT" && ! port_served_by_local_redis "$REDIS_PORT"; then
-        printf 'warning: Redis port %s is held by a non-local process; refusing to start a conflicting local Redis\n' "$REDIS_PORT" >&2
+        printf 'warning: Redis port %s is held by a non-local process; refusing to start a conflicting local Redis\n' \
+            "$REDIS_PORT" >&2
         return 1
     fi
-    if [[ -f "$config" ]]; then
+    if [[ -n "$config" && -f "$config" ]]; then
         conf_port=$(local_redis_config_port 2>/dev/null || true)
         if [[ -n "$conf_port" && "$conf_port" != "$REDIS_PORT" ]]; then
             redis-server "$config" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
@@ -455,7 +567,7 @@ start_redis_without_systemd() {
 configure_redis() {
     local unit pw
 
-    # 显式 REDIS_URL / LAGRAN_REDIS_URL 最高优先：用户明确要使用外部 Redis。
+    # 显式 REDIS_URL / LAGRAN_REDIS_URL 最高优先：用户明确要使用外部 Redis
     if [[ -n "${REDIS_URL:-}" ]]; then
         printf '%s' "$REDIS_URL"
         return 0
@@ -467,6 +579,7 @@ configure_redis() {
 
     pw="${REDIS_PASSWORD:-$(local_redis_password 2>/dev/null || true)}"
 
+    # 已经在线且是本地进程
     if local_redis_ping; then
         if [[ -n "$pw" ]]; then
             printf 'redis://:%s@127.0.0.1:%s/0' "$pw" "$REDIS_PORT"
@@ -476,24 +589,16 @@ configure_redis() {
         return 0
     fi
 
+    # 尝试通过 systemd 启动
     for unit in redis-server.service redis.service valkey.service; do
         systemctl_unit_exists "$unit" || continue
-        if ! "$SYSTEMCTL" enable "$unit" >/dev/null 2>&1 || ! "$SYSTEMCTL" start "$unit" >/dev/null 2>&1; then
+
+        if ! "$SYSTEMCTL" enable "$unit" >/dev/null 2>&1 || \
+           ! "$SYSTEMCTL" start "$unit" >/dev/null 2>&1; then
             start_redis_without_systemd || true
-            if local_redis_ping; then
-                if [[ -n "$pw" ]]; then
-                    printf 'redis://:%s@127.0.0.1:%s/0' "$pw" "$REDIS_PORT"
-                else
-                    printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
-                fi
-                return 0
-            fi
-            printf 'warning: %s could not start; service diagnostics follow\n' "$unit" >&2
-            "$SYSTEMCTL" status "$unit" --no-pager -l >&2 || true
-            journalctl -u "$unit" -n 40 --no-pager >&2 || true
-            break
         fi
-        for _ in $(seq 1 10); do
+
+        for _ in $(seq 1 15); do
             if local_redis_ping; then
                 if [[ -n "$pw" ]]; then
                     printf 'redis://:%s@127.0.0.1:%s/0' "$pw" "$REDIS_PORT"
@@ -504,18 +609,16 @@ configure_redis() {
             fi
             sleep 1
         done
-        printf 'warning: %s started but local Redis did not answer PING on port %s; service diagnostics follow\n' "$unit" "$REDIS_PORT" >&2
+
+        printf 'warning: %s started but local Redis/Valkey did not answer PING on port %s\n' \
+            "$unit" "$REDIS_PORT" >&2
         "$SYSTEMCTL" status "$unit" --no-pager -l >&2 || true
         journalctl -u "$unit" -n 40 --no-pager >&2 || true
         break
     done
 
-    # 本地 Redis 起不来：如果 6379 有外部响应，明确提示但不自动采用。
-    if redis_ping_at 6379; then
-        printf 'warning: Redis is responding on 127.0.0.1:6379 but it is not the local redis-server (likely a docker container). To use it, set REDIS_URL=redis://[:password@]127.0.0.1:6379/0 and reinstall. Otherwise the control plane will use built-in fallbacks.\n' >&2
-    else
-        printf 'warning: Redis is unavailable; the control plane will use built-in fallbacks\n' >&2
-    fi
+    # 到这里说明本地没有成功启动，且用户没有提供外部 URL → 强制失败
+    fail "local Redis/Valkey could not be started on port $REDIS_PORT (and no REDIS_URL/LAGRAN_REDIS_URL was provided). Check the service logs above, or set REDIS_URL / LAGRAN_REDIS_URL to use an external instance"
 }
 
 create_local_database() {
@@ -714,7 +817,7 @@ if (( ! ready )); then
     write_config "$FINAL_BIND" false true
     "$SYSTEMCTL" stop lagran-control.service >/dev/null 2>&1 || true
     unset ADMIN_PASS PG_PASSWORD
-    fail 'Control did not become healthy; service stopped to prevent a restart loop. Fix the reported error and rerun dpkg --configure -a'
+    fail 'Control did not become healthy; service stopped to prevent a restart loop. Fix the reported error and rerun package configuration'
 fi
 
 admin_created=0
@@ -752,6 +855,14 @@ fi
 install -o root -g root -m 0600 /dev/null "$MARKER"
 
 local_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+# 2. 如果为空，安全地启动第二种方法（用 if 语句包裹，100% 免疫 set -e）
+if [ -z "$local_ip" ]; then
+    local_ip=$(ip route get 1.0.0.1 2>/dev/null | awk '{print $7}' || true)
+fi
+# 3. 如果还为空，启动第三种方法
+if [ -z "$local_ip" ]; then
+    local_ip=$(ip addr show 2>/dev/null | grep 'inet ' | grep -v '127.0.0.1' | awk '{print $2}' | cut -d/ -f1 | head -n1 || true)
+fi
 bind_host=${FINAL_BIND%:*}
 if [[ -n "${CONTROL_PUBLIC_URL:-}" ]]; then
     control_url=${CONTROL_PUBLIC_URL%/}
