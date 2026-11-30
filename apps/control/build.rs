@@ -48,6 +48,27 @@ fn generate_frontend_assets() {
     fs::write(out, generated).expect("cannot write embedded frontend asset index");
 }
 
+fn generate_embedded_geoip() {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let data = manifest.join("../../data");
+    let v4 = data.join("ip2region_v4.xdb");
+    let v6 = data.join("ip2region_v6.xdb");
+    println!("cargo:rerun-if-changed={}", v4.display());
+    println!("cargo:rerun-if-changed={}", v6.display());
+    for path in [&v4, &v6] {
+        if !path.is_file() {
+            panic!("embedded GeoIP database not found at {}", path.display());
+        }
+    }
+    let generated = format!(
+        "pub static GEOIP_V4: &[u8] = include_bytes!({v4:?});\npub static GEOIP_V6: &[u8] = include_bytes!({v6:?});\n",
+        v4 = v4,
+        v6 = v6,
+    );
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("embedded_geoip.rs");
+    fs::write(out, generated).expect("cannot write embedded GeoIP index");
+}
+
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git").args(args).output().ok()?;
     if !output.status.success() {
@@ -127,4 +148,5 @@ fn main() {
     println!("cargo:rustc-env=LAGRAN_BUILD_VERSION={version}+{hash}");
 
     generate_frontend_assets();
+    generate_embedded_geoip();
 }

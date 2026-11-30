@@ -7,6 +7,10 @@
 
 mod ip2region;
 
+mod embedded_geoip {
+    include!(concat!(env!("OUT_DIR"), "/embedded_geoip.rs"));
+}
+
 use crate::repository;
 use crate::state::AppState;
 use axum::{extract::State, Json};
@@ -157,8 +161,15 @@ impl GeoTable {
 
     pub fn load_with_ipv6(path: &str, ipv6_path: &str) -> Self {
         let mut table = Self::default();
+        let v4_path = if path.trim().is_empty() {
+            "<embedded>/ip2region_v4.xdb"
+        } else {
+            path
+        };
 
-        if !path.trim().is_empty() {
+        if path.trim().is_empty() {
+            table.assign_xdb(v4_path, embedded_geoip::GEOIP_V4.to_vec());
+        } else {
             match std::fs::read(path) {
                 Ok(raw) if ip2region::is_xdb_file(path, &raw) => {
                     table.assign_xdb(path, raw);
@@ -187,15 +198,15 @@ impl GeoTable {
                     }
                 }
                 Err(_) => {
-                    tracing::warn!(
-                        path,
-                        "geoip file not found; scheduling falls back to weights"
-                    );
+                    tracing::warn!(path, "geoip file not found; using embedded ip2region v4 database");
+                    table.assign_xdb("<embedded>/ip2region_v4.xdb", embedded_geoip::GEOIP_V4.to_vec());
                 }
             }
         }
 
-        if !ipv6_path.trim().is_empty() {
+        if ipv6_path.trim().is_empty() {
+            table.assign_xdb("<embedded>/ip2region_v6.xdb", embedded_geoip::GEOIP_V6.to_vec());
+        } else {
             match std::fs::read(ipv6_path) {
                 Ok(raw) if ip2region::is_xdb_file(ipv6_path, &raw) => {
                     table.assign_xdb(ipv6_path, raw);
@@ -207,7 +218,8 @@ impl GeoTable {
                     );
                 }
                 Err(_) => {
-                    tracing::warn!(path = ipv6_path, "IPv6 geoip file not found");
+                    tracing::warn!(path = ipv6_path, "IPv6 geoip file not found; using embedded ip2region v6 database");
+                    table.assign_xdb("<embedded>/ip2region_v6.xdb", embedded_geoip::GEOIP_V6.to_vec());
                 }
             }
         }
