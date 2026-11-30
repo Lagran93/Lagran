@@ -409,11 +409,27 @@ migrate_local_redis_port() {
         return 1
     }
 
+    # 在同一个 dnf/apt 事务里刚装完 redis 时，unit 文件已经在磁盘上，但 systemd
+    # 还没 daemon-reload，因此 `systemctl stop` 会报 “Unit redis.service not
+    # loaded”。之前这里把它当成“停不掉服务，拒绝改配置”而直接失败，整个安装
+    # 就断在迁移这一步（Oracle Linux 8 / RHEL 8 上必现）。
+    #
+    # 先 reload 一次让 systemd 认识新 unit；如果仍然停不掉，那才是真的有问题。
+    if systemd_running && have systemctl; then
+        "$SYSTEMCTL" daemon-reload >/dev/null 2>&1 || true
+    fi
+
     printf 'Stopping %s before changing %s\n' "$unit" "$conf" >&2
-    "$SYSTEMCTL" stop "$unit" >/dev/null 2>&1 || {
-        printf 'Failed to stop %s; refusing to edit its live configuration\n' "$unit" >&2
-        return 1
-    }
+    if ! "$SYSTEMCTL" stop "$unit" >/dev/null 2>&1; then
+        # 区分“unit 根本不存在/未加载”和“服务真的停不下来”。
+        if ! "$SYSTEMCTL" cat "$unit" >/dev/null 2>&1; then
+            printf '%s is not a unit systemd knows about; skipping the stop and editing the config directly\n' \
+                "$unit" >&2
+        else
+            printf 'Failed to stop %s; refusing to edit its live configuration\n' "$unit" >&2
+            return 1
+        fi
+    fi
 
     [[ -e "${conf}.lagran-backup" ]] || cp -a "$conf" "${conf}.lagran-backup"
     tmp=$(mktemp "${conf}.XXXXXX")
@@ -839,6 +855,46 @@ create_local_database() {
     if ! PGPASSWORD="$db_password" psql -h 127.0.0.1 -p "$PG_PORT" -U lagran -d lagran \
         -v ON_ERROR_STOP=1 -Atqc 'SELECT 1' >/dev/null; then
         fail 'generated PostgreSQL credentials failed TCP authentication; inspect pg_hba.conf and PostgreSQL logs'
+    fi
+
+    ensure_gen_random_uuid "$db_password"
+}
+
+# 迁移脚本里大量使用 gen_random_uuid()。这个函数 PostgreSQL 13 起才内置，
+# 12 及更早版本只存在于 pgcrypto 扩展里。RHEL/CentOS/Oracle Linux 8 默认
+# 模块流是 PostgreSQL 10，于是 control 启动时在第一个迁移就报
+#   ERROR: function gen_random_uuid() does not exist
+# 服务永远起不来，而 configure 只会看到“health check 不通过”。
+#
+# 这里按 serversion 判断：< 13 时确保目标库装了 pgcrypto。没有 pgcrypto
+# （没装 postgresql-contrib）时给出明确的可执行提示，而不是让用户去猜日志。
+ensure_gen_random_uuid() {
+    local db_password=$1 version_num has_func
+
+    version_num=$(runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc \
+        "SELECT current_setting('server_version_num')::int" 2>/dev/null || true)
+    [[ "$version_num" =~ ^[0-9]+$ ]] || return 0
+
+    # 13+ 内置，无需处理。
+    (( version_num >= 130000 )) && return 0
+
+    has_func=$(runuser -u postgres -- psql -p "$PG_PORT" -d lagran -Atqc \
+        "SELECT count(*) FROM pg_proc WHERE proname = 'gen_random_uuid'" 2>/dev/null || echo 0)
+    [[ "$has_func" == "0" ]] || return 0
+
+    printf 'PostgreSQL %s (< 13) has no built-in gen_random_uuid(); enabling the pgcrypto extension\n' \
+        "$(runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SHOW server_version' 2>/dev/null || echo '<13')" >&2
+
+    if ! runuser -u postgres -- psql -p "$PG_PORT" -d lagran -v ON_ERROR_STOP=1 \
+        -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto' >/dev/null 2>&1; then
+        # pgcrypto.control 不存在 = contrib 没装。
+        local hint
+        hint=$(pkg_install_hint postgresql-contrib)
+        fail "PostgreSQL < 13 needs the pgcrypto extension for gen_random_uuid(), but it is not available. Install it: ${hint}; then re-run /usr/lib/lagran-control/configure"
+    fi
+
+    if ! runuser -u postgres -- psql -p "$PG_PORT" -d lagran -Atqc 'SELECT gen_random_uuid()' >/dev/null 2>&1; then
+        fail 'pgcrypto was created but gen_random_uuid() is still unavailable; check the PostgreSQL logs'
     fi
 }
 

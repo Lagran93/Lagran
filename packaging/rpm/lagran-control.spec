@@ -33,6 +33,11 @@ Requires:       postgresql
 Requires:       postgresql-server
 Requires:       iproute
 
+# 迁移脚本用 gen_random_uuid()，PostgreSQL 13 起才内置。RHEL/CentOS/Oracle
+# Linux 8 的默认模块流是 PostgreSQL 10，该函数只存在于 pgcrypto 扩展里，因此
+# 必须带上 postgresql-contrib，否则 control 启动时第一个迁移就失败。
+Requires:       postgresql-contrib
+
 # valkey 包本身不提供 redis-cli；configure 已能回退到 valkey-cli，因此这里只做
 # 弱依赖，避免在不需要 redis-cli 的环境上强行拉包。
 Recommends:     %{?fedora:valkey-compat-redis}%{!?fedora:redis}
