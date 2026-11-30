@@ -50,6 +50,7 @@ coverage/
 !/data/
 !/data/ip2region_v4.xdb
 !/data/ip2region_v6.xdb
+!/data/geolite2/
 !/data/geolite2/GeoLite2-ASN.mmdb
 !/data/geolite2/GeoLite2-Country.mmdb
 *.db

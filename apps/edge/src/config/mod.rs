@@ -153,9 +153,11 @@ pub struct EdgeConfig {
     pub cert_dir: String,
     /// Directory to cache verified signed WAF rulepacks.
     pub waf_rulepack_cache_dir: String,
-    /// MaxMind GeoLite2-Country database used by the WAF country rules.
+    /// Optional external MaxMind Country database override. Empty uses the
+    /// database embedded in the edge binary.
     pub geoip_country_db: String,
-    /// MaxMind GeoLite2-ASN database used by the WAF ASN rules.
+    /// Optional external MaxMind ASN database override. Empty uses the
+    /// database embedded in the edge binary.
     pub geoip_asn_db: String,
     /// Trust `X-Forwarded-For` for the client IP (only behind a trusted proxy).
     ///
@@ -426,10 +428,8 @@ impl Default for EdgeConfig {
             cert_dir: std::env::var("CERT_DIR").unwrap_or_else(|_| "./data/certs".into()),
             waf_rulepack_cache_dir: std::env::var("WAF_RULEPACK_CACHE_DIR")
                 .unwrap_or_else(|_| "./data/waf-rulepacks".into()),
-            geoip_country_db: std::env::var("GEOIP_COUNTRY_DB")
-                .unwrap_or_else(|_| "./data/maxmind/GeoLite2-Country.mmdb".into()),
-            geoip_asn_db: std::env::var("GEOIP_ASN_DB")
-                .unwrap_or_else(|_| "./data/maxmind/GeoLite2-ASN.mmdb".into()),
+            geoip_country_db: std::env::var("GEOIP_COUNTRY_DB").unwrap_or_default(),
+            geoip_asn_db: std::env::var("GEOIP_ASN_DB").unwrap_or_default(),
             trust_proxy_headers: bool_env("TRUST_PROXY_HEADERS", false),
             // Parsed lazily below so a typo fails startup with a clear message.
             trusted_proxies: crate::security::trusted_proxy::TrustedProxies::default(),

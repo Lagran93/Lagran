@@ -7,6 +7,10 @@
 
 use maxminddb::Reader;
 use serde::Deserialize;
+
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_geolite2.rs"));
+}
 use std::net::IpAddr;
 
 /// Country/ASN information resolved for one client address.
@@ -62,8 +66,8 @@ impl GeoLookup {
 
     /// Load the configured databases once at startup.
     pub fn load(country_path: &str, asn_path: &str) -> Self {
-        let country = open(country_path, "country");
-        let asn = open(asn_path, "asn");
+        let country = open_or_embedded(country_path, "country", embedded::GEOLITE2_COUNTRY);
+        let asn = open_or_embedded(asn_path, "asn", embedded::GEOLITE2_ASN);
         if country.is_none() && asn.is_none() {
             tracing::warn!(
                 country = %country_path,
@@ -107,6 +111,26 @@ impl GeoLookup {
     }
 }
 
+fn open_or_embedded(path: &str, kind: &str, embedded: &'static [u8]) -> Option<Reader<Vec<u8>>> {
+    match open(path, kind) {
+        Some(reader) => Some(reader),
+        None => match Reader::from_source(embedded.to_vec()) {
+            Ok(reader) => {
+                tracing::info!(
+                    kind,
+                    path = "<embedded>",
+                    "loaded embedded MaxMind database"
+                );
+                Some(reader)
+            }
+            Err(error) => {
+                tracing::error!(kind, error = %error, "embedded MaxMind database is invalid");
+                None
+            }
+        },
+    }
+}
+
 fn open(path: &str, kind: &str) -> Option<Reader<Vec<u8>>> {
     let path = path.trim();
     if path.is_empty() {
@@ -130,15 +154,15 @@ mod tests {
     use std::path::Path;
 
     fn db(name: &str) -> String {
-        format!("{}/../../data/maxmind/{name}", env!("CARGO_MANIFEST_DIR"))
+        format!("{}/../../data/geolite2/{name}", env!("CARGO_MANIFEST_DIR"))
     }
 
     #[test]
-    fn missing_database_yields_no_geo_data() {
+    fn missing_database_uses_embedded_geo_data() {
         let lookup = GeoLookup::load("/nonexistent/country.mmdb", "/nonexistent/asn.mmdb");
-        assert!(!lookup.is_enabled());
+        assert!(lookup.is_enabled());
         let info = lookup.lookup(Some("1.1.1.1".parse().unwrap()));
-        assert_eq!(info, GeoInfo::default());
+        assert!(info.country.is_some() || info.asn.is_some());
         assert_eq!(lookup.lookup(None), GeoInfo::default());
     }
 

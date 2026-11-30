@@ -38,10 +38,11 @@ pub struct AppConfig {
     /// Public base URL of the control plane (used in node install commands).
     /// Empty = derive from the incoming request Host header.
     pub public_url: String,
-    /// Geo database used by the scheduler. Prefers ip2region XDB
-    /// (`ip2region_v4.xdb`); V2Ray `geoip.dat` and legacy JSON remain supported.
+    /// Optional external Geo database override. Empty uses the embedded
+    /// ip2region v4 XDB; V2Ray `geoip.dat` and legacy JSON remain supported.
     pub geoip_path: String,
-    /// Optional ip2region XDB for IPv6 clients (`ip2region_v6.xdb`).
+    /// Optional external ip2region XDB override for IPv6 clients. Empty uses
+    /// the embedded v6 database.
     pub geoip_ipv6_path: String,
     /// TTL returned by the scheduling API (seconds).
     pub schedule_ttl: u64,
@@ -142,7 +143,7 @@ impl Default for AppConfig {
                 .or_else(|| env_nonempty("GEOIP_IP2REGION_PATH"))
                 .or_else(|| env_nonempty("GEOIP_DAT_PATH"))
                 .or_else(|| env_nonempty("GEOIP_JSON_PATH"))
-                .unwrap_or_else(|| "./data/ip2region_v4.xdb".into()),
+                .unwrap_or_default(),
             geoip_ipv6_path: env_nonempty("GEOIP_IPV6_PATH").unwrap_or_default(),
             schedule_ttl: std::env::var("SCHEDULE_TTL")
                 .ok()

@@ -1,5 +1,27 @@
 use std::process::Command;
 
+fn generate_embedded_geolite2() {
+    let manifest = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let data = manifest.join("../../data/geolite2");
+    let country = data.join("GeoLite2-Country.mmdb");
+    let asn = data.join("GeoLite2-ASN.mmdb");
+    println!("cargo:rerun-if-changed={}", country.display());
+    println!("cargo:rerun-if-changed={}", asn.display());
+    for path in [&country, &asn] {
+        if !path.is_file() {
+            panic!("embedded GeoLite2 database not found at {}", path.display());
+        }
+    }
+    let generated = format!(
+        "pub static GEOLITE2_COUNTRY: &[u8] = include_bytes!({country:?});\npub static GEOLITE2_ASN: &[u8] = include_bytes!({asn:?});\n",
+        country = country,
+        asn = asn,
+    );
+    let out =
+        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("embedded_geolite2.rs");
+    std::fs::write(out, generated).expect("cannot write embedded GeoLite2 index");
+}
+
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git").args(args).output().ok()?;
     if !output.status.success() {
@@ -77,4 +99,5 @@ fn main() {
 
     println!("cargo:rustc-env=LAGRAN_GIT_HASH={hash}");
     println!("cargo:rustc-env=LAGRAN_BUILD_VERSION={version}+{hash}");
+    generate_embedded_geolite2();
 }
