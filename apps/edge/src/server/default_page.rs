@@ -222,9 +222,14 @@ pub fn waf_blocked_page(host: &str, path: &str, rule: &str, category: &str) -> R
         "xss" => "XSS 跨站脚本",
         "traversal" => "路径穿越",
         "scanners" => "恶意扫描",
+        "crlf" => "CRLF / 头注入",
+        "protocol" => "协议异常",
         "ip_deny" => "IP 黑名单",
         "geo_deny" => "Geo 黑名单",
         "asn_deny" => "ASN 黑名单",
+        "geo_allow" => "Geo/ASN 白名单",
+        "security_level" => "安全级别",
+        "custom" => "自定义规则",
         _ => "自定义规则",
     };
     let body = format!(
@@ -574,6 +579,34 @@ mod tests {
                 "{status} page must advertise its exact length"
             );
             assert!(!body.is_empty(), "{status} page must not be empty");
+        }
+    }
+
+    #[tokio::test]
+    async fn waf_block_page_labels_every_category() {
+        use http_body_util::BodyExt;
+
+        for (category, label) in [
+            ("sqli", "SQL 注入"),
+            ("xss", "XSS 跨站脚本"),
+            ("traversal", "路径穿越"),
+            ("scanners", "恶意扫描"),
+            ("crlf", "CRLF / 头注入"),
+            ("protocol", "协议异常"),
+            ("ip_deny", "IP 黑名单"),
+            ("geo_deny", "Geo 黑名单"),
+            ("asn_deny", "ASN 黑名单"),
+            ("geo_allow", "Geo/ASN 白名单"),
+            ("security_level", "安全级别"),
+            ("custom", "自定义规则"),
+        ] {
+            let resp = waf_blocked_page("cdn.test", "/", "rule", category);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let html = String::from_utf8_lossy(&body);
+            assert!(
+                html.contains(&format!("（{label}）")),
+                "category {category} must render as {label}"
+            );
         }
     }
 
