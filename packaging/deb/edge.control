@@ -1,0 +1,13 @@
+Package: lagran-edge
+Version: @VERSION@
+Section: web
+Priority: optional
+Architecture: amd64
+Depends: systemd, curl, ca-certificates, passwd, coreutils, tar, openssl
+Maintainer: Lagran Team <maintainers@lagran.dev>
+Homepage: https://github.com/Lagran93/Lagran
+Description: Lagran CDN edge node (data plane)
+ Runs the Lagran CDN data plane and registers this host with the control
+ plane. NODE_ID, NODE_REGION, CONTROL_URL and AGENT_TOKEN are read from the
+ environment on the apt command line; remaining settings come from
+ /usr/share/lagran-edge/edge.env.template.

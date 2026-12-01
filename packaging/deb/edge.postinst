@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+case "${1:-}" in
+    configure)
+        exec /usr/lib/lagran-edge/configure
+        ;;
+esac
+exit 0

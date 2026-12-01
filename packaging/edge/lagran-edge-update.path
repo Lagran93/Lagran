@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for Lagran CDN edge update requests
+
+[Path]
+PathExists=/var/lib/lagran/edge/edge-update.request
+Unit=lagran-edge-update.service
+
+[Install]
+WantedBy=multi-user.target

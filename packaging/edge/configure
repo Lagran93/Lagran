@@ -1,0 +1,419 @@
+#!/bin/bash
+# lagran-edge 包安装后的配置脚本（由 postinst / %post 调用）。
+#
+# 用法：把节点身份作为环境变量交给包管理器，apt/dnf 会把它继承给本进程：
+#
+#   sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
+#       CONTROL_URL=https://cdn.example.com AGENT_TOKEN='<节点令牌>' \
+#       apt install -y ./lagran-edge_<version>_amd64.deb
+#
+#   sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
+#       CONTROL_URL=https://cdn.example.com AGENT_TOKEN='<节点令牌>' \
+#       dnf install -y ./lagran-edge-<version>-<release>.x86_64.rpm
+#
+# 四个变量缺失时不会写配置：新装必须给出 NODE_ID 与 AGENT_TOKEN（控制台建节点
+# 时生成）；NODE_REGION 默认 local，CONTROL_URL 默认 http://127.0.0.1:8080。
+# 其余参数取 /usr/share/lagran-edge/edge.env.template 的默认值。
+#
+# 已存在的 /etc/lagran/edge.env 只更新这四个键（显式传入时），其余内容原样保留。
+set -Eeuo pipefail
+
+if [[ -z "${BASH_VERSION:-}" ]]; then
+    printf 'lagran-edge package: this installer requires bash (BASH_VERSION is unset)\n' >&2
+    exit 1
+fi
+
+CONF_DIR=/etc/lagran
+CONF_FILE=$CONF_DIR/edge.env
+TEMPLATE=/usr/share/lagran-edge/edge.env.template
+DATA_DIR=/var/lib/lagran
+EDGE_DIR=$DATA_DIR/edge
+LOG_DIR=/var/log/lagran
+INFO_FILE=$DATA_DIR/edge-install-info.txt
+UPDATE_REPO=${LAGRAN_UPDATE_REPO:-Lagran93/Lagran}
+
+die()  { printf 'lagran-edge package: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'lagran-edge package: warning: %s\n' "$*" >&2; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+[[ $EUID -eq 0 ]] || die 'installation must run as root (use sudo)'
+umask 077
+
+# ---------------------------------------------------------------------------
+# 账号与目录
+#
+# 与 lagran-control 的 configure 同一套约定：每个服务一个私有组，另外加入共享
+# 的 lagran 组，用来穿越 /var/lib/lagran 与 certs/cache。getent 在极小镜像里
+# 可能不存在，缺失时退回直接读 /etc/passwd、/etc/group。
+# ---------------------------------------------------------------------------
+group_exists() {
+    local name=$1
+    if have getent; then
+        getent group "$name" >/dev/null 2>&1 && return 0
+    fi
+    grep -q "^${name}:" /etc/group 2>/dev/null
+}
+
+user_exists() {
+    local name=$1
+    if have getent; then
+        getent passwd "$name" >/dev/null 2>&1 && return 0
+    fi
+    grep -q "^${name}:" /etc/passwd 2>/dev/null
+}
+
+group_name_of_gid() {
+    local gid=$1 line
+    if have getent; then
+        line=$(getent group "$gid" 2>/dev/null | head -n 1) || true
+        [[ -n "$line" ]] && { printf '%s' "${line%%:*}"; return 0; }
+    fi
+    line=$(grep -E "^[^:]*:[^:]*:${gid}:" /etc/group 2>/dev/null | head -n 1) || true
+    [[ -n "$line" ]] && { printf '%s' "${line%%:*}"; return 0; }
+    return 1
+}
+
+# nologin 的位置随发行版不同：Debian/openSUSE 在 /usr/sbin，RHEL/Fedora 两者都
+# 有，Alpine 与精简镜像只有 /sbin/nologin。
+nologin_shell() {
+    local candidate
+    for candidate in /usr/sbin/nologin /sbin/nologin /usr/bin/nologin /bin/nologin; do
+        [[ -x "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+    done
+    printf '/bin/false'
+}
+
+ensure_group() {
+    local name=$1
+    group_exists "$name" && return 0
+    groupadd --system "$name" 2>/dev/null || true
+    group_exists "$name" && return 0
+    die "could not create group '$name'"
+}
+
+ensure_accounts() {
+    ensure_group lagran
+    ensure_group lagran-edge
+    if ! user_exists lagran-edge; then
+        useradd --system --gid lagran-edge --home-dir "$DATA_DIR" \
+            --shell "$(nologin_shell)" lagran-edge 2>/dev/null || true
+        user_exists lagran-edge || die "could not create user 'lagran-edge'"
+    else
+        local primary_gid
+        primary_gid=$(id -g lagran-edge)
+        if [[ "$(group_name_of_gid "$primary_gid" 2>/dev/null || true)" == lagran ]]; then
+            usermod --gid lagran-edge lagran-edge
+        fi
+    fi
+    if ! id -nG lagran-edge | tr ' ' '\n' | grep -qx lagran; then
+        usermod -aG lagran lagran-edge
+    fi
+
+    install -d -o root -g lagran -m 2770 "$DATA_DIR" "$LOG_DIR"
+    install -d -o lagran-edge -g lagran-edge -m 0750 "$EDGE_DIR"
+    install -d -o lagran-edge -g lagran -m 0750 "$DATA_DIR/certs" "$DATA_DIR/cache"
+    install -d -o root -g root -m 0755 "$CONF_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# systemd
+# ---------------------------------------------------------------------------
+systemd_running() {
+    [[ -d /run/systemd/system ]] || return 1
+    have systemctl || return 1
+    if [[ -r /proc/1/comm ]]; then
+        local comm
+        read -r comm < /proc/1/comm 2>/dev/null || comm=""
+        [[ "$comm" == "systemd" ]] || return 1
+    fi
+    local state
+    state=$(systemctl is-system-running 2>/dev/null || true)
+    case "$state" in
+        running|degraded|starting|initializing|maintenance) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# 安装参数
+# ---------------------------------------------------------------------------
+NODE_ID=${NODE_ID:-}
+NODE_REGION=${NODE_REGION:-}
+CONTROL_URL=${CONTROL_URL:-}
+AGENT_TOKEN=${AGENT_TOKEN:-}
+
+# 可选覆盖；不传就用模板默认值。
+EDGE_LISTEN=${EDGE_LISTEN:-}
+EDGE_ADMIN_LISTEN=${EDGE_ADMIN_LISTEN:-}
+AGENT_URL=${AGENT_URL:-}
+PUBLIC_IP=${PUBLIC_IP:-}
+REDIS_URL=${REDIS_URL:-}
+WAF_RULEPACK_SECRET=${WAF_RULEPACK_SECRET:-}
+CHALLENGE_SECRET=${CHALLENGE_SECRET:-}
+
+rand_hex() {
+    if have openssl; then
+        openssl rand -hex "$1"
+    else
+        od -An -N "$1" -tx1 /dev/urandom | tr -d ' \n'
+    fi
+}
+
+valid_listen() { [[ "$1" =~ ^[^[:space:]]+:[0-9]{1,5}$ ]]; }
+
+usage_hint() {
+    cat >&2 <<'EOF'
+节点身份必须通过环境变量传入（控制台创建节点时生成 NODE_ID 与 AGENT_TOKEN）：
+
+  sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
+      CONTROL_URL=https://cdn.example.com AGENT_TOKEN='<节点令牌>' \
+      apt install -y ./lagran-edge_<version>_amd64.deb
+
+RPM 系发行版把 apt install 换成：
+
+  sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
+      CONTROL_URL=https://cdn.example.com AGENT_TOKEN='<节点令牌>' \
+      dnf install -y ./lagran-edge-<version>-<release>.x86_64.rpm
+EOF
+}
+
+validate_inputs() {
+    if [[ -n "$NODE_ID" ]] && [[ ! "$NODE_ID" =~ ^[A-Za-z0-9._:-]{1,128}$ ]]; then
+        die "invalid NODE_ID '$NODE_ID' (letters, digits, dot, underscore, colon, dash)"
+    fi
+    if [[ -n "$NODE_REGION" ]] && [[ ! "$NODE_REGION" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+        die "invalid NODE_REGION '$NODE_REGION' (letters, digits, dot, underscore, dash)"
+    fi
+    if [[ -n "$AGENT_TOKEN" && "$AGENT_TOKEN" == *[[:space:]]* ]]; then
+        die 'AGENT_TOKEN must not contain whitespace'
+    fi
+    if [[ -n "$CONTROL_URL" ]]; then
+        [[ "$CONTROL_URL" =~ ^https?://[^[:space:]]+$ ]] || \
+            die "invalid CONTROL_URL '$CONTROL_URL' (must start with http:// or https://)"
+        while [[ "$CONTROL_URL" == */ ]]; do CONTROL_URL=${CONTROL_URL%/}; done
+    fi
+    if [[ -n "$EDGE_LISTEN" ]] && ! valid_listen "$EDGE_LISTEN"; then
+        die "invalid EDGE_LISTEN '$EDGE_LISTEN' (expected host:port)"
+    fi
+    if [[ -n "$EDGE_ADMIN_LISTEN" ]] && ! valid_listen "$EDGE_ADMIN_LISTEN"; then
+        die "invalid EDGE_ADMIN_LISTEN '$EDGE_ADMIN_LISTEN' (expected host:port)"
+    fi
+    if [[ "${EDGE_LISTEN:-0.0.0.0:80}" == "${EDGE_ADMIN_LISTEN:-127.0.0.1:8081}" ]]; then
+        die 'EDGE_ADMIN_LISTEN must differ from EDGE_LISTEN'
+    fi
+}
+
+# 模板占位符 @KEY@ 的取值：环境变量优先，否则用默认值。
+env_value() {
+    case "$1" in
+        EDGE_LISTEN)         printf '%s' "${EDGE_LISTEN:-0.0.0.0:80}" ;;
+        EDGE_ADMIN_LISTEN)   printf '%s' "${EDGE_ADMIN_LISTEN:-127.0.0.1:8081}" ;;
+        NODE_ID)             printf '%s' "$NODE_ID" ;;
+        NODE_REGION)         printf '%s' "${NODE_REGION:-local}" ;;
+        PUBLIC_IP)           printf '%s' "$PUBLIC_IP" ;;
+        CONTROL_URL)         printf '%s' "${CONTROL_URL:-http://127.0.0.1:8080}" ;;
+        AGENT_URL)           resolve_agent_url ;;
+        AGENT_TOKEN)         printf '%s' "$AGENT_TOKEN" ;;
+        WAF_RULEPACK_SECRET) printf '%s' "$WAF_RULEPACK_SECRET" ;;
+        CHALLENGE_SECRET)    printf '%s' "$CHALLENGE_SECRET" ;;
+        REDIS_URL)           printf '%s' "$REDIS_URL" ;;
+        *)                   return 1 ;;
+    esac
+}
+
+# 控制面回调地址，默认由 EDGE_ADMIN_LISTEN 的端口推导（与 install.sh 一致）。
+# 跨机部署时控制面必须能访问到这个地址，届时显式传 AGENT_URL。
+resolve_agent_url() {
+    if [[ -n "$AGENT_URL" ]]; then
+        printf '%s' "$AGENT_URL"
+        return 0
+    fi
+    local listen=${EDGE_ADMIN_LISTEN:-127.0.0.1:8081}
+    case "$listen" in
+        *:*) printf 'http://127.0.0.1:%s' "${listen##*:}" ;;
+        *)   printf 'http://127.0.0.1:8081' ;;
+    esac
+}
+
+render_template() {
+    local line key value
+    [[ -r "$TEMPLATE" ]] || die "missing package template: $TEMPLATE"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^([A-Z][A-Z0-9_]*)=@([A-Z][A-Z0-9_]*)@$ ]]; then
+            key=${BASH_REMATCH[1]}
+            if value=$(env_value "$key"); then
+                printf '%s=%s\n' "$key" "$value"
+                continue
+            fi
+        fi
+        printf '%s\n' "$line"
+    done < "$TEMPLATE"
+}
+
+# 已存在的配置：只替换显式传入的四个键，其余行（含注释与自定义项）原样保留。
+rewrite_managed_keys() {
+    local line key tmp seen=" "
+    tmp=$(mktemp "$CONF_DIR/edge.env.XXXXXX")
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^([A-Z][A-Z0-9_]*)= ]]; then
+            key=${BASH_REMATCH[1]}
+            case "$key" in
+                EDGE_LISTEN|EDGE_ADMIN_LISTEN|NODE_ID|NODE_REGION|PUBLIC_IP|CONTROL_URL|AGENT_URL|AGENT_TOKEN|WAF_RULEPACK_SECRET|CHALLENGE_SECRET|REDIS_URL)
+                    if [[ -n "${!key:-}" ]]; then
+                        printf '%s=%s\n' "$key" "${!key}" >> "$tmp"
+                        seen="$seen$key "
+                        continue
+                    fi
+                    ;;
+            esac
+        fi
+        printf '%s\n' "$line" >> "$tmp"
+    done < "$CONF_FILE"
+    for key in EDGE_LISTEN EDGE_ADMIN_LISTEN NODE_ID NODE_REGION PUBLIC_IP CONTROL_URL \
+        AGENT_URL AGENT_TOKEN WAF_RULEPACK_SECRET CHALLENGE_SECRET REDIS_URL; do
+        if [[ -n "${!key:-}" && "$seen" != *" $key "* ]]; then
+            printf '%s=%s\n' "$key" "${!key}" >> "$tmp"
+        fi
+    done
+    chown root:lagran-edge "$tmp" 2>/dev/null || true
+    chmod 0640 "$tmp"
+    mv -f "$tmp" "$CONF_FILE"
+}
+
+write_edge_env() {
+    local tmp
+    if [[ -f "$CONF_FILE" ]]; then
+        printf 'Keeping existing %s (only explicitly passed keys are updated)\n' "$CONF_FILE"
+        rewrite_managed_keys
+    else
+        [[ -n "$NODE_ID" ]] || { usage_hint; die 'NODE_ID is required for a new installation'; }
+        [[ -n "$AGENT_TOKEN" ]] || { usage_hint; die 'AGENT_TOKEN is required for a new installation'; }
+        CHALLENGE_SECRET=${CHALLENGE_SECRET:-$(rand_hex 32)}
+        tmp=$(mktemp "$CONF_DIR/edge.env.XXXXXX")
+        render_template > "$tmp"
+        chown root:lagran-edge "$tmp" 2>/dev/null || true
+        chmod 0640 "$tmp"
+        mv -f "$tmp" "$CONF_FILE"
+    fi
+    chown root:lagran-edge "$CONF_FILE" 2>/dev/null || true
+    chmod 0640 "$CONF_FILE"
+}
+
+write_update_env() {
+    local tmp
+    [[ "$UPDATE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || \
+        die 'LAGRAN_UPDATE_REPO must be owner/repository'
+    tmp=$(mktemp "$CONF_DIR/edge-update.env.XXXXXX")
+    {
+        printf 'LAGRAN_PREFIX=/usr\n'
+        printf 'LAGRAN_DATA_DIR=%s\n' "$DATA_DIR"
+        printf 'LAGRAN_UPDATE_REPO=%s\n' "$UPDATE_REPO"
+        printf 'EDGE_UPDATE_REQUEST_PATH=%s/edge-update.request\n' "$EDGE_DIR"
+        printf 'EDGE_UPDATE_STATUS_PATH=%s/edge-update.status\n' "$EDGE_DIR"
+    } > "$tmp"
+    chown root:root "$tmp" 2>/dev/null || true
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$CONF_DIR/edge-update.env"
+}
+
+start_service() {
+    if ! systemd_running; then
+        warn 'systemd is not running on this host; edge.env is ready but the service was not started'
+        warn 'start it manually: set -a; . /etc/lagran/edge.env; set +a; /usr/bin/lagran-edge'
+        return 1
+    fi
+    systemctl daemon-reload
+    systemctl enable lagran-edge.service >/dev/null 2>&1 || true
+    systemctl reset-failed lagran-edge.service >/dev/null 2>&1 || true
+    if ! systemctl restart lagran-edge.service; then
+        systemctl status lagran-edge.service --no-pager -l >&2 || true
+        have journalctl && journalctl -u lagran-edge.service -n 50 --no-pager >&2 || true
+        die 'lagran-edge.service failed to start; fix the error above, then rerun /usr/lib/lagran-edge/configure'
+    fi
+    # 控制台的“升级 Edge”依赖这个 .path 单元；起不来不阻塞安装。
+    if ! systemctl enable --now lagran-edge-update.path >/dev/null 2>&1; then
+        warn 'could not enable lagran-edge-update.path; console-driven edge upgrades will not work'
+    fi
+    return 0
+}
+
+wait_healthy() {
+    local listen port i
+    listen=$(sed -n 's/^EDGE_ADMIN_LISTEN=//p' "$CONF_FILE" | tail -n 1)
+    case "$listen" in
+        *:*) port=${listen##*:} ;;
+        *)   port="" ;;
+    esac
+    if [[ ! "$port" =~ ^[0-9]+$ ]]; then
+        warn 'EDGE_ADMIN_LISTEN has no port (admin API on EDGE_LISTEN); skipping health check'
+        return 0
+    fi
+    if ! have curl; then
+        warn 'curl is not installed; skipping health check'
+        return 0
+    fi
+    for ((i = 1; i <= 30; i++)); do
+        if curl -fsS --connect-timeout 1 --max-time 2 \
+            "http://127.0.0.1:${port}/__lagran/health" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    systemctl status lagran-edge.service --no-pager -l >&2 || true
+    have journalctl && journalctl -u lagran-edge.service -n 50 --no-pager >&2 || true
+    die "lagran-edge did not answer /__lagran/health on 127.0.0.1:${port} within 30s; see the logs above"
+}
+
+summary() {
+    local node_id node_region listen admin
+    node_id=$(sed -n 's/^NODE_ID=//p' "$CONF_FILE" | tail -n 1)
+    node_region=$(sed -n 's/^NODE_REGION=//p' "$CONF_FILE" | tail -n 1)
+    listen=$(sed -n 's/^EDGE_LISTEN=//p' "$CONF_FILE" | tail -n 1)
+    admin=$(sed -n 's/^EDGE_ADMIN_LISTEN=//p' "$CONF_FILE" | tail -n 1)
+    node_region=${node_region:-local}
+
+    {
+        printf '\n'
+        printf '========================================================\n'
+        printf '  Lagran Edge installation complete\n'
+        printf '========================================================\n'
+        printf '  %-12s : %s\n' 'NODE_ID' "$node_id"
+        printf '  %-12s : %s\n' 'NODE_REGION' "$node_region"
+        printf '  %-12s : %s\n' 'Listen' "$listen"
+        printf '  %-12s : %s\n' 'Admin' "$admin"
+        printf '  %-12s : %s\n' 'Env file' "$CONF_FILE"
+        if [[ -n "$admin" ]]; then
+            printf '  %-12s : http://127.0.0.1:%s/__lagran/health\n' 'Health' "${admin##*:}"
+        fi
+        printf '========================================================\n'
+        printf '\n'
+    } | tee "$INFO_FILE"
+    chown root:lagran "$INFO_FILE" 2>/dev/null || true
+    chmod 0640 "$INFO_FILE" 2>/dev/null || true
+}
+
+# EDGE_ADMIN_LISTEN 与 EDGE_LISTEN 相同会被边缘进程拒绝启动；配置文件写完后
+# 用最终生效的值再校验一次（只覆盖其中一个时 validate_inputs 看不到）。
+assert_listen_differ() {
+    local listen admin
+    listen=$(sed -n 's/^EDGE_LISTEN=//p' "$CONF_FILE" | tail -n 1)
+    admin=$(sed -n 's/^EDGE_ADMIN_LISTEN=//p' "$CONF_FILE" | tail -n 1)
+    if [[ -n "$admin" && "$listen" == "$admin" ]]; then
+        die "EDGE_ADMIN_LISTEN must differ from EDGE_LISTEN (both are $listen); give EDGE_ADMIN_LISTEN another port"
+    fi
+}
+
+ensure_accounts
+validate_inputs
+write_edge_env
+assert_listen_differ
+write_update_env
+
+if start_service; then
+    wait_healthy
+else
+    summary
+    exit 0
+fi
+
+summary

@@ -1,0 +1,31 @@
+[Unit]
+Description=Lagran CDN Edge Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lagran-edge
+Group=lagran-edge
+SupplementaryGroups=lagran
+EnvironmentFile=/etc/lagran/edge.env
+# Ensure the edge-private data directory exists and is owned by the edge user.
+ExecStartPre=+/bin/mkdir -p /var/lib/lagran/edge
+ExecStartPre=+/bin/chown lagran-edge:lagran-edge /var/lib/lagran/edge
+ExecStartPre=+/bin/chmod 0750 /var/lib/lagran/edge
+WorkingDirectory=/var/lib/lagran
+ExecStart=/usr/bin/lagran-edge
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/lagran /var/log/lagran
+
+[Install]
+WantedBy=multi-user.target

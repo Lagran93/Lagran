@@ -123,6 +123,27 @@ DEB/RPM 将 control 和更新助手安装到 `/usr/bin`，systemd 配置位于�
 ./install.sh --help
 ```
 
+#### 边缘节点包
+
+Release 里同时提供 `lagran-edge_<version>_amd64.deb` 和 `lagran-edge-<version>*.rpm`。节点身份在安装命令前用环境变量传入，其余参数取内置模板默认值：
+
+```bash
+sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
+  CONTROL_URL=https://cdn.example.com AGENT_TOKEN='<节点令牌>' \
+  apt install ./lagran-edge_<version>_amd64.deb
+
+sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
+  CONTROL_URL=https://cdn.example.com AGENT_TOKEN='<节点令牌>' \
+  dnf install -y ./lagran-edge-<version>*.rpm
+```
+
+- `NODE_ID`、`AGENT_TOKEN` 必填（控制台创建节点时生成）；`NODE_REGION` 默认 `local`，`CONTROL_URL` 默认 `http://127.0.0.1:8080`。
+- 用 `sudo env K=V ...` 而不是 `sudo K=V ...`：前者不依赖 sudoers 的 `setenv` 权限，环境变量能可靠地传给 `dpkg`/`rpm` 的安装脚本。
+- 四个值写入 `/etc/lagran/edge.env`（`root:lagran-edge 0640`），其余键取 `/usr/share/lagran-edge/edge.env.template` 默认值；已存在该文件时只更新这四个键，自定义项保持不变。
+- 可选覆盖：`EDGE_LISTEN`、`EDGE_ADMIN_LISTEN`、`PUBLIC_IP`、`AGENT_URL`、`WAF_RULEPACK_SECRET`、`CHALLENGE_SECRET`、`REDIS_URL`、`LAGRAN_UPDATE_REPO`。
+- 安装后自动启用 `lagran-edge.service` 与 `lagran-edge-update.path`（控制台一键升级用），健康检查 `http://127.0.0.1:8081/__lagran/health`。
+- 安装脚本失败时包管理器返回非零；修正后重跑 `sudo /usr/lib/lagran-edge/configure` 即可（环境变量同样适用）。
+
 ### 大文件缓存
 
 需要缓存大对象（默认 8 MiB～1 GiB）时，在 `/etc/lagran/edge.env` 启用：
