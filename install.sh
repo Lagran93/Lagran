@@ -320,6 +320,12 @@ install_binary() {
 
 resolve_release() {
   log "Resolving release"
+  # Release tags are published as v1.2.3. Accept `1.2.3` too, so the download URL
+  # (which needs the real tag) and the asset name (which drops the leading v)
+  # can never disagree. A tag resolved from the GitHub API is used verbatim.
+  if [[ "$VERSION" != v* && "$VERSION" =~ ^[0-9] ]]; then
+    VERSION="v${VERSION}"
+  fi
   if [[ "$VERSION" == "latest" ]]; then
     VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -1)"

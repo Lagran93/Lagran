@@ -150,8 +150,6 @@ jobs:
           mkdir -p dist/lagran-control-packages
           ./packaging/build-packages.sh "${TAG}" \
             dist/lagran-binaries/lagran-control dist/lagran-control-packages
-          sha256sum dist/lagran-control-packages/*.deb dist/lagran-control-packages/*.rpm \
-            > dist/lagran-control-packages/SHA256SUMS
           mkdir -p stage/bin stage/web
           cp dist/lagran-binaries/lagran-control stage/bin/
           cp dist/lagran-binaries/lagran-edge stage/bin/
@@ -167,7 +165,23 @@ jobs:
           cp control.env.example edge.env.example dns.env.example install.sh update.sh edge-update.sh README.md LICENSE stage/
           printf '%s\n' "${TAG}" > stage/VERSION
           tar -C stage -czf "lagran-cdn-${VERSION}-linux-amd64.tar.gz" .
-          sha256sum "lagran-cdn-${VERSION}-linux-amd64.tar.gz" > SHA256SUMS
+          # One manifest for every released asset. A GitHub release is a flat
+          # namespace and `sha256sum -c` runs from the download directory, so
+          # every entry must be a bare basename and there must be exactly one
+          # SHA256SUMS asset. A second, identically named manifest under
+          # dist/lagran-control-packages/ made the two uploads overwrite each
+          # other: the release kept the package list only, with no tarball line,
+          # so install.sh and the updaters failed checksum verification.
+          {
+            sha256sum "lagran-cdn-${VERSION}-linux-amd64.tar.gz"
+            ( cd dist/lagran-control-packages && sha256sum ./*.deb ./*.rpm | sed 's|  \./|  |' )
+          } > SHA256SUMS
+          # Fail here instead of publishing a manifest the installers cannot use.
+          grep -qF "  lagran-cdn-${VERSION}-linux-amd64.tar.gz" SHA256SUMS
+          if grep -qE '^[0-9a-f]{64}  .*/' SHA256SUMS; then
+            echo "error: SHA256SUMS entries must be basenames" >&2
+            exit 1
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           cat SHA256SUMS
       - name: Upload release bundle
@@ -203,6 +217,27 @@ jobs:
         with:
           name: lagran-control-packages
           path: dist/packages
+      - name: Verify release manifest
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          # Reproduce the flat directory a user downloads from the release and
+          # verify it the way they would, plus the exact grep the installers do.
+          # A manifest that describes other files -- or carries dist/... paths --
+          # fails here instead of shipping to users.
+          stage="$(mktemp -d)"
+          trap 'rm -rf "${stage}"' EXIT
+          asset="$(basename "$(ls lagran-cdn-*.tar.gz)")"
+          cp "${asset}" SHA256SUMS "${stage}/"
+          for pkg in packages/*.deb packages/*.rpm; do
+            if [ -e "${pkg}" ]; then cp "${pkg}" "${stage}/"; fi
+          done
+          (
+            cd "${stage}"
+            sha256sum -c SHA256SUMS
+            grep -qF "  ${asset}" SHA256SUMS
+          )
+          echo "manifest covers ${asset} and every package"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag }}
@@ -211,6 +246,5 @@ jobs:
             dist/SHA256SUMS
             dist/packages/*.deb
             dist/packages/*.rpm
-            dist/packages/SHA256SUMS
           generate_release_notes: true
           fail_on_unmatched_files: false
