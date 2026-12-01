@@ -384,6 +384,49 @@ port_served_by_local_redis() {
         grep -qE 'users:\(\("(redis-server|valkey-server|valkey)"'
 }
 
+# 找出正在监听 $port 的进程号（不依赖 ss -p 能否解析出进程名）。
+#
+# 背景：WSL 里 `ss -ltnp` 对某些监听只给 cgroup 而不给 users:(("name"))，
+# 于是 port_served_by_local_redis 判成“不是本地 redis”，脚本就去迁移端口。
+# 但那个进程其实还占着 6379：迁移后系统里就有两个 redis（新的 6380、旧的
+# 6379），旧的还会在下次被拉起时抢回 6379，最终 start 失败、包卡在 iF。
+# 这里直接按 /proc 的 socket inode 反查，比 ss 可靠。
+redis_pids_on_port() {
+    local port=$1 hex inodes pid fd link ino
+    printf -v hex '%04X' "$port"
+    # /proc/net/tcp 的 local_address 形如 0100007F:18EB，端口是最后 4 位；
+    # 第 4 列 0A 表示 LISTEN。
+    inodes=$(awk -v p=":$hex" 'NR>1 && $2 ~ p"$" && $4 == "0A" {print $10}' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u)
+    [[ -n "$inodes" ]] || return 1
+    for pid in /proc/[0-9]*; do
+        pid=${pid#/proc/}
+        for fd in "/proc/$pid"/fd/*; do
+            link=$(readlink "$fd" 2>/dev/null) || continue
+            case "$link" in socket:\[*\]) ;; *) continue ;; esac
+            ino=${link#socket:[}; ino=${ino%]}
+            if grep -qx "$ino" <<<"$inodes"; then
+                printf '%s\n' "$pid"
+                break
+            fi
+        done
+    done | sort -u
+}
+
+# 该端口上是否有 redis/valkey 进程在监听。
+port_held_by_redis_process() {
+    local port=$1 pids pid
+    pids=$(redis_pids_on_port "$port" 2>/dev/null || true)
+    [[ -n "$pids" ]] || return 1
+    while read -r pid; do
+        [[ -n "$pid" ]] || continue
+        if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qE 'redis-server|valkey-server'; then
+            return 0
+        fi
+    done <<<"$pids"
+    return 1
+}
+
 local_redis_config_file() {
     if [[ -f /etc/redis/redis.conf ]]; then
         printf '%s' /etc/redis/redis.conf
@@ -596,6 +639,38 @@ migrate_local_redis_port() {
         sleep 1
     fi
 
+    # unit 停掉之后，原端口上可能仍有“孤儿” redis 进程在跑。
+    #
+    # 典型场景：WSL 里 systemd 重启过、或先前手工起过 redis，进程已脱离 unit
+    # 管理，`systemctl stop` 管不到它。此时直接改配置并 start，会出现两个
+    # redis 抢端口，start 失败、包卡在 iF。这里把残留的 redis/valkey 进程
+    # 按端口精确找出来并结束掉。
+    if port_listener "$from_port"; then
+        local stale_pids
+        stale_pids=$(redis_pids_on_port "$from_port" 2>/dev/null || true)
+        if [[ -n "$stale_pids" ]]; then
+            printf 'Terminating stale Redis/Valkey processes still holding port %s: %s\n' \
+                "$from_port" "$(tr '\n' ' ' <<<"$stale_pids")" >&2
+            local sp
+            while read -r sp; do
+                [[ -n "$sp" ]] || continue
+                kill "$sp" 2>/dev/null || true
+            done <<<"$stale_pids"
+            for _ in $(seq 1 10); do
+                port_listener "$from_port" || break
+                sleep 1
+            done
+            # 仍然占着就强杀
+            if port_listener "$from_port"; then
+                while read -r sp; do
+                    [[ -n "$sp" ]] || continue
+                    kill -9 "$sp" 2>/dev/null || true
+                done <<<"$stale_pids"
+                sleep 1
+            fi
+        fi
+    fi
+
     [[ -e "${conf}.lagran-backup" ]] || cp -a "$conf" "${conf}.lagran-backup"
     # 首次安装时 redis 的目录可能还不存在（见 ensure_redis_runtime_dirs），
     # 必须在启动前补上，否则 start 会因为配置里的 dir/logfile 无效而失败。
@@ -619,20 +694,29 @@ migrate_local_redis_port() {
 
     if (( have_systemd )); then
         if ! "$SYSTEMCTL" start "$unit" >/dev/null 2>&1; then
-            printf 'Failed to start %s after changing it to port %s\n' "$unit" "$to_port" >&2
-            # 把被吞掉的真实原因打出来：redis 自己把日志写到配置文件里的
-            # logfile（Debian 默认 /var/log/redis/redis-server.log），
-            # journal 里往往只有 systemd 的转述，两边都看。
-            "$SYSTEMCTL" status "$unit" --no-pager -l >&2 2>&1 || true
-            journalctl -u "$unit" -n 20 --no-pager >&2 2>&1 || true
-            local rlog
-            rlog=$(redis_log_file "$conf" 2>/dev/null || true)
-            if [[ -n "$rlog" && -r "$rlog" ]]; then
-                printf '  --- %s (last 20 lines) ---\n' "$rlog" >&2
-                tail -n 20 "$rlog" >&2 || true
+            # 最常见的假失败：unit 因反复重启触发了 systemd 的启动限流
+            # （StartLimitBurst=5 / StartLimitIntervalUSec=10s）。此时不管配置
+            # 对不对，`systemctl start` 都直接返回 “Start request repeated too
+            # quickly”，而日志里只剩限流前那几次重启的残留输出（例如旧的 6379
+            # bind 失败），极具误导性。先 reset-failed 清掉计数器再试一次。
+            "$SYSTEMCTL" reset-failed "$unit" >/dev/null 2>&1 || true
+            if ! "$SYSTEMCTL" start "$unit" >/dev/null 2>&1; then
+                printf 'Failed to start %s after changing it to port %s\n' "$unit" "$to_port" >&2
+                # 把被吞掉的真实原因打出来：redis 自己把日志写到配置里的
+                # logfile（Debian 默认 /var/log/redis/redis-server.log），
+                # journal 里往往只有 systemd 的转述，两边都看。
+                "$SYSTEMCTL" status "$unit" --no-pager -l >&2 2>&1 || true
+                journalctl -u "$unit" -n 20 --no-pager >&2 2>&1 || true
+                local rlog
+                rlog=$(redis_log_file "$conf" 2>/dev/null || true)
+                if [[ -n "$rlog" && -r "$rlog" ]]; then
+                    printf '  --- %s (last 20 lines) ---\n' "$rlog" >&2
+                    tail -n 20 "$rlog" >&2 || true
+                fi
+                rollback_redis_config "$conf" "$unit" "$from_port" "$have_systemd" || true
+                return 1
             fi
-            rollback_redis_config "$conf" "$unit" "$from_port" "$have_systemd" || true
-            return 1
+            printf 'Started %s after clearing its start-limit counter\n' "$unit" >&2
         fi
     else
         # 无 systemd：直接按新配置拉起 redis-server/valkey-server。
@@ -650,6 +734,16 @@ migrate_local_redis_port() {
         fi
         sleep 1
     done
+
+    # 迁移已经改了配置并成功 start，但 PING 没通。这时不要急着回滚：
+    # 回滚会指向一个仍然被占用的旧端口（见 rollback_redis_config 的说明），
+    # 而且很多时候只是 redis 还在加载 RDB 没到 “Ready”。
+    # 只要新端口已经在监听，就认为迁移成功，让上层继续（control 自己会重试）。
+    if port_listener "$to_port"; then
+        printf 'Redis/Valkey is listening on port %s but did not answer PING in time; continuing\n' \
+            "$to_port" >&2
+        return 0
+    fi
 
     printf 'Redis/Valkey did not answer PING on migrated port %s. Diagnostics follow\n' "$to_port" >&2
     if (( have_systemd )); then
@@ -749,6 +843,39 @@ preflight_standard_ports() {
         REDIS_PORT=$local_redis_port
         if port_served_by_local_redis "$REDIS_PORT" && local_redis_ping; then
             printf 'Using local Redis/Valkey on port %s (online)\n' "$REDIS_PORT" >&2
+        elif port_held_by_redis_process "$REDIS_PORT"; then
+            # 端口被一个 redis/valkey 进程占着，只是 ss 没解析出进程名
+            # （WSL 上常见）。这不叫“外部进程占用”：直接重启 unit 接管即可，
+            # 不要迁移端口，否则会留下两个 redis 实例。
+            printf 'Port %s is held by a local Redis/Valkey process; restarting it instead of migrating\n' \
+                "$REDIS_PORT" >&2
+            if systemd_running; then
+                local unit_here
+                unit_here=$(local_redis_service 2>/dev/null || true)
+                if [[ -n "$unit_here" ]]; then
+                    "$SYSTEMCTL" stop "$unit_here" >/dev/null 2>&1 || true
+                    # 停掉后仍有残留进程（脱离 unit 的孤儿）就结束掉
+                    local p
+                    for p in $(redis_pids_on_port "$REDIS_PORT" 2>/dev/null || true); do
+                        kill "$p" 2>/dev/null || true
+                    done
+                    sleep 1
+                    for p in $(redis_pids_on_port "$REDIS_PORT" 2>/dev/null || true); do
+                        kill -9 "$p" 2>/dev/null || true
+                    done
+                    sleep 1
+                    "$SYSTEMCTL" start "$unit_here" >/dev/null 2>&1 || true
+                fi
+            else
+                local p
+                for p in $(redis_pids_on_port "$REDIS_PORT" 2>/dev/null || true); do
+                    kill "$p" 2>/dev/null || true
+                done
+                sleep 1
+                for p in $(redis_pids_on_port "$REDIS_PORT" 2>/dev/null || true); do
+                    kill -9 "$p" 2>/dev/null || true
+                done
+            fi
         elif port_listener "$REDIS_PORT"; then
             if [[ -n "${LAGRAN_REDIS_PORT:-}" ]]; then
                 new_redis_port=$LAGRAN_REDIS_PORT
@@ -1023,6 +1150,10 @@ configure_redis() {
 
     for unit in redis-server.service redis.service valkey.service; do
         systemctl_unit_exists "$unit" || continue
+
+        # 先清掉启动限流计数：unit 之前反复失败过时，systemctl start 会直接
+        # 返回 “Start request repeated too quickly”，与当前配置正确与否无关。
+        "$SYSTEMCTL" reset-failed "$unit" >/dev/null 2>&1 || true
 
         if ! "$SYSTEMCTL" enable "$unit" >/dev/null 2>&1 || \
            ! "$SYSTEMCTL" start "$unit" >/dev/null 2>&1; then
