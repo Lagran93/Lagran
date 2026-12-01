@@ -72,6 +72,50 @@ pkg_install_hint() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# getent 在极小镜像里可能不存在（Alpine 把它放在 musl-utils，而非默认安装），
+# 但这里只需要查本机的 /etc/passwd、/etc/group。getent 优先（走 nsswitch，能
+# 看到 LDAP/sssd 提供的账号），拿不到再退回直接读文件，避免因为缺一个查询工具
+# 就让整个安装失败。
+group_exists() {
+    local name=$1
+    if have getent; then
+        getent group "$name" >/dev/null 2>&1 && return 0
+    fi
+    grep -q "^${name}:" /etc/group 2>/dev/null
+}
+
+user_exists() {
+    local name=$1
+    if have getent; then
+        getent passwd "$name" >/dev/null 2>&1 && return 0
+    fi
+    grep -q "^${name}:" /etc/passwd 2>/dev/null
+}
+
+# 由 gid 反查组名。getent 的入参既可能是名字也可能是数字，所以再按“第三个
+# 字段等于该 gid”校验一次，避免组名恰好是数字时张冠李戴。
+group_name_of_gid() {
+    local gid=$1 line
+    if have getent; then
+        line=$(getent group "$gid" 2>/dev/null | head -n 1) || true
+        [[ -n "$line" ]] && { printf '%s' "${line%%:*}"; return 0; }
+    fi
+    line=$(grep -E "^[^:]*:[^:]*:${gid}:" /etc/group 2>/dev/null | head -n 1) || true
+    [[ -n "$line" ]] && { printf '%s' "${line%%:*}"; return 0; }
+    return 1
+}
+
+# nologin 的位置随发行版不同：Debian/openSUSE 在 /usr/sbin，RHEL/Fedora 两者都
+# 有（/sbin 通常指向 /usr/sbin），Alpine 与精简镜像只有 /sbin/nologin。
+# 取第一个存在的；都没有就退回 /bin/false，避免 useradd 因 --shell 无效而失败。
+nologin_shell() {
+    local candidate
+    for candidate in /usr/sbin/nologin /sbin/nologin /usr/bin/nologin /bin/nologin; do
+        [[ -x "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+    done
+    printf '/bin/false'
+}
+
 # awk：每个发行版都装了某种实现，但名字不一定是 awk。之前直接调用 awk 在
 # 精简镜像里会因为缺 gawk 而整段配置写入失败。
 # 把“组件名”翻译成各发行版真正的包名。
@@ -286,14 +330,27 @@ if [[ "$CONTROL_BIND_EXPLICIT" -eq 1 ]]; then
     fi
 fi
 
+# 建组：groupadd 失败后复查一次，覆盖“组其实由 NSS（LDAP/sssd）提供，因此
+# groupadd 报 already exists”的情况，别把本来可用的系统判成安装失败。
+ensure_group() {
+    local name=$1
+    group_exists "$name" && return 0
+    groupadd --system "$name" 2>/dev/null || true
+    group_exists "$name" && return 0
+    fail "could not create group '$name'; create it manually and re-run /usr/lib/lagran-control/configure"
+}
+
 ensure_accounts() {
-    getent group lagran >/dev/null 2>&1 || groupadd --system lagran
-    getent group lagran-control >/dev/null 2>&1 || groupadd --system lagran-control
-    if ! id -u lagran-control >/dev/null 2>&1; then
-        useradd --system --gid lagran-control --home-dir "$DATA_DIR" --shell /usr/sbin/nologin lagran-control
+    ensure_group lagran
+    ensure_group lagran-control
+    if ! user_exists lagran-control; then
+        local shell
+        shell=$(nologin_shell)
+        useradd --system --gid lagran-control --home-dir "$DATA_DIR" --shell "$shell" lagran-control || true
+        user_exists lagran-control || fail "could not create user 'lagran-control' (useradd --shell $shell failed)"
     else
         primary_gid=$(id -g lagran-control)
-        if [[ "$(getent group "$primary_gid" 2>/dev/null | cut -d: -f1)" == lagran ]]; then
+        if [[ "$(group_name_of_gid "$primary_gid" 2>/dev/null || true)" == lagran ]]; then
             usermod --gid lagran-control lagran-control
         fi
     fi
@@ -385,11 +442,21 @@ find_free_control_port() {
 # PostgreSQL 端口辅助：区分本地集群和外部进程（例如 docker 容器）
 # ---------------------------------------------------------------------------
 port_served_by_local_pg() {
-    local port=$1
-    command -v ss >/dev/null 2>&1 || return 1
+    local port=$1 pid
     # 进程名在不同发行版/包装下可能是 postgres 或 postmaster；ss 的输出格式
     # 也随 iproute2 版本略有差异，因此两种名字都匹配。
-    ss -H -ltnp "sport = :$port" 2>/dev/null | grep -qE 'users:\(\("(postgres|postmaster)"'
+    if have ss && ss -H -ltnp "sport = :$port" 2>/dev/null | grep -qE 'users:\(\("(postgres|postmaster)"'; then
+        return 0
+    fi
+    # ss 不可用、或 ss 只给 cgroup 不给进程名时按 /proc 反查。缺了这一步，一台
+    # 没有 iproute2 的机器上，健康的本地集群会被 preflight 当成“外部进程占用”，
+    # 进而改掉 postgresql.conf 的端口（早期 Fedora 上就是这么把集群改坏的）。
+    for pid in $(pids_listening_on_port "$port" 2>/dev/null || true); do
+        if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qE '(^|/)(postgres|postmaster)([[:space:]]|$)'; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 find_free_pg_port() {
@@ -399,6 +466,22 @@ find_free_pg_port() {
         (( port <= 5600 )) || return 1
     done
     printf '%s' "$port"
+}
+
+# PostgreSQL 的 server 工具不一定在 PATH 里：Debian 系的发行版/PGDG 包把
+# initdb、pg_ctl 放在 /usr/lib/postgresql/<ver>/bin，RHEL 系的 PGDG 仓库放在
+# /usr/pgsql-<ver>/bin。只按 PATH 调用会在这些安装方式下报 “command not found”。
+pg_bin() {
+    local name=$1 candidate
+    if have "$name"; then
+        printf '%s' "$name"
+        return 0
+    fi
+    for candidate in /usr/lib/postgresql/*/bin/"$name" /usr/pgsql-*/bin/"$name" \
+        /usr/lib/postgresql/bin/"$name" /usr/local/pgsql/bin/"$name"; do
+        [[ -x "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+    done
+    return 1
 }
 
 # 打印本地 PostgreSQL 实际配置的端口。
@@ -481,10 +564,14 @@ migrate_local_pg_cluster_port() {
 # ---------------------------------------------------------------------------
 port_served_by_local_redis() {
     local port=$1
-    command -v ss >/dev/null 2>&1 || return 1
     # 同时支持 redis-server、valkey-server、valkey；Fedora 41+ 默认是 valkey。
-    ss -H -ltnp "sport = :$port" 2>/dev/null | \
-        grep -qE 'users:\(\("(redis-server|valkey-server|valkey)"'
+    if have ss && ss -H -ltnp "sport = :$port" 2>/dev/null | \
+        grep -qE 'users:\(\("(redis-server|valkey-server|valkey)"'; then
+        return 0
+    fi
+    # ss 不可用或没解析出进程名时按 /proc 反查（见 pids_listening_on_port），
+    # 避免把本地 redis 误判成外部进程而去做无谓的端口迁移。
+    port_held_by_redis_process "$port"
 }
 
 # 找出正在监听 $port 的进程号（不依赖 ss -p 能否解析出进程名）。
@@ -493,13 +580,16 @@ port_served_by_local_redis() {
 # 于是 port_served_by_local_redis 判成“不是本地 redis”，脚本就去迁移端口。
 # 但那个进程其实还占着 6379：迁移后系统里就有两个 redis（新的 6380、旧的
 # 6379），旧的还会在下次被拉起时抢回 6379，最终 start 失败、包卡在 iF。
-# 这里直接按 /proc 的 socket inode 反查，比 ss 可靠。
-redis_pids_on_port() {
-    local port=$1 hex inodes pid fd link ino
+# 这里直接按 /proc 的 socket inode 反查，比 ss 可靠；PostgreSQL 的“本地集群”
+# 判断也复用它——没有 iproute2 的精简镜像里 ss 根本不存在。
+pids_listening_on_port() {
+    local port=$1 hex inodes pid fd link ino awk_real
     printf -v hex '%04X' "$port"
+    awk_real=$(awk_bin) || return 1
     # /proc/net/tcp 的 local_address 形如 0100007F:18EB，端口是最后 4 位；
     # 第 4 列 0A 表示 LISTEN。
-    inodes=$(awk -v p=":$hex" 'NR>1 && $2 ~ p"$" && $4 == "0A" {print $10}' \
+    # shellcheck disable=SC2086
+    inodes=$($awk_real -v p=":$hex" 'NR>1 && $2 ~ p"$" && $4 == "0A" {print $10}' \
         /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u)
     [[ -n "$inodes" ]] || return 1
     for pid in /proc/[0-9]*; do
@@ -519,7 +609,7 @@ redis_pids_on_port() {
 # 该端口上是否有 redis/valkey 进程在监听。
 port_held_by_redis_process() {
     local port=$1 pids pid
-    pids=$(redis_pids_on_port "$port" 2>/dev/null || true)
+    pids=$(pids_listening_on_port "$port" 2>/dev/null || true)
     [[ -n "$pids" ]] || return 1
     while read -r pid; do
         [[ -n "$pid" ]] || continue
@@ -583,7 +673,7 @@ ensure_redis_runtime_dirs() {
 
     # 属主：优先 redis，其次 valkey。
     for candidate in redis valkey; do
-        if getent passwd "$candidate" >/dev/null 2>&1; then owner=$candidate; break; fi
+        if user_exists "$candidate"; then owner=$candidate; break; fi
     done
 
     # --- dir（数据目录）---
@@ -998,7 +1088,7 @@ migrate_local_redis_port() {
     # 按端口精确找出来并结束掉。
     if port_listener "$from_port"; then
         local stale_pids
-        stale_pids=$(redis_pids_on_port "$from_port" 2>/dev/null || true)
+        stale_pids=$(pids_listening_on_port "$from_port" 2>/dev/null || true)
         if [[ -n "$stale_pids" ]]; then
             printf 'Terminating stale Redis/Valkey processes still holding port %s: %s\n' \
                 "$from_port" "$(tr '\n' ' ' <<<"$stale_pids")" >&2
@@ -1113,18 +1203,61 @@ migrate_local_redis_port() {
     return 1
 }
 
+# 没有 redis-cli / valkey-cli 时的兜底：直接用 bash 的 /dev/tcp 说 RESP。
+#
+# 某些发行版把客户端工具拆成独立子包（例如只装了 valkey 主包的镜像），而
+# Redis 本身是健康的。之前 configure_redis 会因为拿不到 PING 应答就把整个
+# 安装判失败，这里补一条不依赖外部工具的探测路径。
+#
+# 函数体写成子 shell：对端提前关连接时写操作会触发 SIGPIPE，只该让这次探测
+# 失败，不能把安装脚本一起带走。变量不需要 local —— 子 shell 退出即销毁。
+redis_ping_raw() (
+    port=$1 password=${2:-} reply=""
+    exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 1
+    if [[ -n "$password" ]]; then
+        # 用 RESP 数组而不是内联 "AUTH <pass>"，密码含空格时也不会被拆开。
+        # 这里的 $4 是 RESP 的长度前缀，不是 shell 变量。
+        # shellcheck disable=SC2016
+        printf '*2\r\n$4\r\nAUTH\r\n$%s\r\n%s\r\n' "${#password}" "$password" >&3 || exit 1
+        IFS= read -r -t 3 reply <&3 || exit 1
+        [[ "${reply%$'\r'}" == +OK ]] || exit 1
+    fi
+    # $4 同样是长度前缀。
+    # shellcheck disable=SC2016
+    printf '*1\r\n$4\r\nPING\r\n' >&3 || exit 1
+    IFS= read -r -t 3 reply <&3 || exit 1
+    exec 3>&- 3<&-
+    [[ "${reply%$'\r'}" == +PONG ]]
+) 2>/dev/null
+
 redis_ping_at() {
     local port=$1 password=${2:-}
     local cli auth=()
-    cli=$(redis_cli_bin) || return 1
-    [[ -n "$password" ]] && auth=(-a "$password" --no-auth-warning)
-    # valkey-cli 接受与 redis-cli 相同的参数，包括 --no-auth-warning。
-    "$cli" -h 127.0.0.1 -p "$port" "${auth[@]}" ping 2>/dev/null | grep -qx PONG
+    if cli=$(redis_cli_bin); then
+        if [[ -n "$password" ]]; then
+            auth=(-a "$password" --no-auth-warning)
+        fi
+        # valkey-cli 接受与 redis-cli 相同的参数，包括 --no-auth-warning。
+        "$cli" -h 127.0.0.1 -p "$port" "${auth[@]}" ping 2>/dev/null | grep -qx PONG
+        return $?
+    fi
+    redis_ping_raw "$port" "$password"
 }
 
 local_redis_ping() {
     local pw="${REDIS_PASSWORD:-$(local_redis_password 2>/dev/null || true)}"
-    port_served_by_local_redis "$REDIS_PORT" && redis_ping_at "$REDIS_PORT" "$pw"
+    port_served_by_local_redis "$REDIS_PORT" || return 1
+    if redis_ping_at "$REDIS_PORT" "$pw"; then
+        return 0
+    fi
+    # 一个 CLI 都没装时无法真正 PING；只要端口确实由本地 redis/valkey 进程
+    # 监听，就认为它可用，别让“缺客户端工具”变成安装失败。
+    if ! redis_cli_bin >/dev/null 2>&1; then
+        printf 'warning: no redis-cli/valkey-cli is installed; trusting the Redis/Valkey process listening on port %s\n' \
+            "$REDIS_PORT" >&2
+        return 0
+    fi
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -1207,11 +1340,11 @@ preflight_standard_ports() {
                     "$SYSTEMCTL" stop "$unit_here" >/dev/null 2>&1 || true
                     # 停掉后仍有残留进程（脱离 unit 的孤儿）就结束掉
                     local p
-                    for p in $(redis_pids_on_port "$REDIS_PORT" 2>/dev/null || true); do
+                    for p in $(pids_listening_on_port "$REDIS_PORT" 2>/dev/null || true); do
                         kill "$p" 2>/dev/null || true
                     done
                     sleep 1
-                    for p in $(redis_pids_on_port "$REDIS_PORT" 2>/dev/null || true); do
+                    for p in $(pids_listening_on_port "$REDIS_PORT" 2>/dev/null || true); do
                         kill -9 "$p" 2>/dev/null || true
                     done
                     sleep 1
@@ -1219,11 +1352,11 @@ preflight_standard_ports() {
                 fi
             else
                 local p
-                for p in $(redis_pids_on_port "$REDIS_PORT" 2>/dev/null || true); do
+                for p in $(pids_listening_on_port "$REDIS_PORT" 2>/dev/null || true); do
                     kill "$p" 2>/dev/null || true
                 done
                 sleep 1
-                for p in $(redis_pids_on_port "$REDIS_PORT" 2>/dev/null || true); do
+                for p in $(pids_listening_on_port "$REDIS_PORT" 2>/dev/null || true); do
                     kill -9 "$p" 2>/dev/null || true
                 done
             fi
@@ -1274,7 +1407,12 @@ ensure_postgresql_runtime_dir() {
 
 prepare_redhat_postgresql() {
     local data=/var/lib/pgsql/data conf
-    command -v postgresql-setup >/dev/null 2>&1 || return 0
+    # 这套 PGDATA 布局属于 RHEL/Fedora/openSUSE：有 postgresql-setup，或者包已经
+    # 建好了 /var/lib/pgsql。Debian 系用 pg_lsclusters 管集群，这里必须原样退出，
+    # 否则会在发行版自己的集群之外再造一个。
+    if ! have postgresql-setup && [[ ! -d /var/lib/pgsql && ! -s "$data/PG_VERSION" ]]; then
+        return 0
+    fi
     ensure_postgresql_runtime_dir
 
     # postgresql-setup 在 systemd 下运行时会先检查 `systemctl show -p
@@ -1297,11 +1435,13 @@ prepare_redhat_postgresql() {
             setup_ok=1
         fi
         if (( ! setup_ok )); then
-            if command -v initdb >/dev/null 2>&1; then
+            local initdb_bin
+            if initdb_bin=$(pg_bin initdb); then
                 printf 'postgresql-setup could not initialise the cluster; falling back to initdb directly\n' >&2
-                chown postgres:postgres "$data" 2>/dev/null || true
+                mkdir -p "$data" 2>/dev/null || true
+                chown postgres:postgres /var/lib/pgsql "$data" 2>/dev/null || true
                 chmod 0700 "$data" 2>/dev/null || true
-                if ! run_as postgres initdb -D "$data" \
+                if ! run_as postgres "$initdb_bin" -D "$data" \
                         --auth-local=peer --auth-host=scram-sha-256 >/dev/null 2>&1; then
                     local initlog=/var/lib/pgsql/initdb_postgresql.log
                     printf 'lagran-control package: initdb failed for %s\n' "$data" >&2
@@ -1309,7 +1449,7 @@ prepare_redhat_postgresql() {
                     fail 'failed to initialize PostgreSQL; see the diagnostics above'
                 fi
             else
-                fail 'postgresql-setup --initdb failed and initdb is not available; install postgresql-server'
+                fail "no PostgreSQL cluster in $data and neither postgresql-setup nor initdb could initialise one; install postgresql-server"
             fi
         fi
     fi
@@ -1324,10 +1464,10 @@ prepare_redhat_postgresql() {
 
 start_postgresql_without_systemd() {
     local cluster_line version name port status
-    local data=/var/lib/pgsql/data log=/var/lib/pgsql/lagran-postgresql.log pidfile pid
+    local data=/var/lib/pgsql/data log=/var/lib/pgsql/lagran-postgresql.log pidfile pid pg_ctl_bin
     # 确保 socket 目录存在
     ensure_postgresql_runtime_dir
-    if [[ -s "$data/PG_VERSION" ]] && command -v pg_ctl >/dev/null 2>&1; then
+    if [[ -s "$data/PG_VERSION" ]] && pg_ctl_bin=$(pg_bin pg_ctl); then
         # A failed postgresql.service can leave systemd restarting the default
         # unit while this script tries the selected port. Stop it before direct
         # PGDATA startup to prevent two launch paths racing each other.
@@ -1344,7 +1484,7 @@ start_postgresql_without_systemd() {
             fi
             rm -f "$pidfile"
         fi
-        if ! run_as postgres pg_ctl -D "$data" \
+        if ! run_as postgres "$pg_ctl_bin" -D "$data" \
             -o "-p $PG_PORT" -l "$log" -w start; then
             printf 'PostgreSQL direct startup failed; log %s follows:\n' "$log" >&2
             if [[ -r "$log" ]]; then
@@ -1717,7 +1857,13 @@ control_real_pid() {
 
 start_control_direct() {
     local logdir=/var/log/lagran
-    install -d -o lagran-control -g lagran-control -m 0750 "$logdir" 2>/dev/null || true
+    # 目录本身沿用文件头的权限模型（root:lagran 2770，同机其它组件也要写），
+    # 只把日志文件交给 lagran-control。之前这里把整个目录改成 lagran-control
+    # 所有，edge（属组 lagran）随后就写不进 /var/log/lagran 了。
+    install -d -o root -g lagran -m 2770 "$logdir" 2>/dev/null || true
+    : >> "$logdir/lagran-control.log" 2>/dev/null || true
+    chown lagran-control:lagran-control "$logdir/lagran-control.log" 2>/dev/null || true
+    chmod 0640 "$logdir/lagran-control.log" 2>/dev/null || true
     if control_pid_running; then
         return 0
     fi
@@ -1824,11 +1970,15 @@ service_close_bootstrap() {
 
 # 依赖前置检查：缺什么直接给出对应发行版的安装命令，别等到中途才失败。
 require_command install coreutils
-require_command getent libc-utils
 require_command groupadd shadow
 require_command useradd shadow
 require_command mktemp coreutils
-require_command awk coreutils
+# awk 不做硬性要求：awk_bin 会在 awk/gawk/mawk/nawk/busybox awk 之间回退；
+# getent 也不再是硬依赖（缺失时退回读 /etc/passwd、/etc/group）。
+if ! awk_bin >/dev/null 2>&1; then
+    printf 'lagran-control package: warning: no awk implementation found; pg_hba.conf may need manual editing; %s\n' \
+        "$(pkg_install_hint_for gawk)" >&2
+fi
 
 ensure_accounts
 
