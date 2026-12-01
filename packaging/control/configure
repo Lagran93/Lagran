@@ -412,6 +412,55 @@ local_redis_service() {
     return 1
 }
 
+# 确保 Redis/Valkey 配置里引用的数据目录存在。
+#
+# Debian 的 redis-server 包的 postinst 里才有 mkdir /var/lib/redis，而包安装
+# 过程中 invoke-rc.d 会被 policy-rc.d 拒绝执行，服务不会启动一次。于是首次
+# 安装（redis 与 lagran-control 在同一个 apt 事务里）时 /var/lib/redis 并不
+# 存在，redis-server 读取 /etc/redis/redis.conf 的 `dir /var/lib/redis` 时
+# 直接报
+#     FATAL CONFIG FILE ERROR
+#     >>> 'dir /var/lib/redis'
+#     No such file or directory
+# 然后退出 1。configure 只看到“start 失败”，回滚并报迁移失败；等用户第二次
+# 运行 apt install 时，systemd 早已把服务跑起来过，目录也就有了，于是成功。
+#
+# 这里按配置文件里的 dir 指令预建目录，避免这个首装专属的假失败。
+ensure_redis_data_dir() {
+    local conf=$1 dir awk_bin_real
+    [[ -n "$conf" && -r "$conf" ]] || return 0
+    awk_bin_real=$(awk_bin 2>/dev/null) || return 0
+    # shellcheck disable=SC2086
+    dir=$($awk_bin_real '
+        /^[[:space:]]*dir[[:space:]]+/ && !seen {
+            v = $0
+            sub(/^[^ \t]+[ \t]+/, "", v)
+            gsub(/^["\047]|["\047]$/, "", v)
+            print v
+            seen = 1
+        }
+    ' "$conf" 2>/dev/null || true)
+    [[ -n "$dir" ]] || return 0
+    if [[ ! -d "$dir" ]]; then
+        printf 'Creating Redis data directory %s referenced by %s\n' "$dir" "$conf" >&2
+        mkdir -p "$dir" 2>/dev/null || {
+            printf 'warning: could not create Redis data directory %s\n' "$dir" >&2
+            return 1
+        }
+    fi
+    # 属主：优先用配置/unit 里指定的用户，否则按 redis→valkey 顺序找。
+    local owner=""
+    local candidate
+    for candidate in redis valkey; do
+        if getent passwd "$candidate" >/dev/null 2>&1; then owner=$candidate; break; fi
+    done
+    if [[ -n "$owner" ]]; then
+        chown "$owner:$owner" "$dir" 2>/dev/null || true
+    fi
+    chmod 0750 "$dir" 2>/dev/null || true
+    return 0
+}
+
 local_redis_config_port() {
     local conf awk_bin_real
     conf=$(local_redis_config_file) || return 1
@@ -486,6 +535,9 @@ migrate_local_redis_port() {
     fi
 
     [[ -e "${conf}.lagran-backup" ]] || cp -a "$conf" "${conf}.lagran-backup"
+    # 首次安装时 redis 的数据目录可能还不存在（见 ensure_redis_data_dir），
+    # 必须在启动前补上，否则 start 会因为配置里的 dir 无效而失败。
+    ensure_redis_data_dir "$conf" || true
     tmp=$(mktemp "${conf}.XXXXXX")
     if grep -Eq '^[[:space:]]*port[[:space:]]+[0-9]+' "$conf"; then
         sed -E "s/^([[:space:]]*)port[[:space:]]+[0-9]+/\1port $to_port/" "$conf" > "$tmp"
@@ -504,15 +556,19 @@ migrate_local_redis_port() {
     fi
 
     if (( have_systemd )); then
-        "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || {
+        if ! "$SYSTEMCTL" start "$unit" >/dev/null 2>&1; then
             printf 'Failed to start %s after changing it to port %s; restoring original config\n' "$unit" "$to_port" >&2
+            # 把被吞掉的真实原因打出来：最常见的两类是配置文件里的 dir 不存在
+            # 和端口被占用，只报“start 失败”会让用户完全无从下手。
+            "$SYSTEMCTL" status "$unit" --no-pager -l >&2 2>&1 || true
+            journalctl -u "$unit" -n 20 --no-pager >&2 2>&1 || true
             cp -a "${conf}.lagran-backup" "$conf"
             if command -v restorecon >/dev/null 2>&1; then
                 restorecon -v "$conf" 2>/dev/null || true
             fi
             "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || true
             return 1
-        }
+        fi
     else
         # 无 systemd：直接按新配置拉起 redis-server/valkey-server。
         start_redis_without_systemd || {
@@ -880,6 +936,9 @@ configure_redis() {
         fi
         return 0
     fi
+
+    # 首次安装时 redis 刚被同一个事务装进来，其数据目录可能还没创建。
+    ensure_redis_data_dir "$(local_redis_config_file 2>/dev/null || true)" || true
 
     # 尝试通过 systemd 启动；systemd 不可用时直接用二进制拉起。
     if ! systemd_running; then
