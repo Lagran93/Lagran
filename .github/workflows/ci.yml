@@ -207,8 +207,10 @@ jobs:
         with:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.tag }}
           files: |
-            dist/*
+            dist/lagran-cdn-*.tar.gz
+            dist/SHA256SUMS
             dist/packages/*.deb
             dist/packages/*.rpm
             dist/packages/SHA256SUMS
           generate_release_notes: true
+          fail_on_unmatched_files: false
