@@ -226,8 +226,14 @@ env_value() {
         AGENT_URL)           resolve_agent_url ;;
         AGENT_TOKEN)         printf '%s' "$AGENT_TOKEN" ;;
         WAF_RULEPACK_SECRET) printf '%s' "${WAF_RULEPACK_SECRET:-cf50855af511ccad2d4f21d95b0d0db8c48484e267e4996bf5b85500db1a1d36}" ;;
-        CHALLENGE_SECRET)    printf '%s' "$CHALLENGE_SECRET" ;;
+        CHALLENGE_SECRET)    printf '%s' "${CHALLENGE_SECRET:-4db12e1c0efa5d26c85bba0dac12cfe54cd23b4d556daecd16898d2a381e6ad1}" ;;
         REDIS_URL)           printf '%s' "$REDIS_URL" ;;
+        CERT_DIR)            printf '%s' "${CERT_DIR:-$DATA_DIR/certs}" ;;
+        DISK_CACHE_DIR)      printf '%s' "${DISK_CACHE_DIR:-$DATA_DIR/cache}" ;;
+        LARGE_CACHE_DIR)     printf '%s' "${LARGE_CACHE_DIR:-$EDGE_DIR/large-cache}" ;;
+        ACCESS_LOG_PATH)     printf '%s' "${ACCESS_LOG_PATH:-$LOG_DIR/edge-access.log}" ;;
+        EDGE_UPDATE_HELPER)  printf '%s' "${EDGE_UPDATE_HELPER:-/usr/bin/lagran-edge-update}" ;;
+        EDGE_UPDATE_REQUEST_PATH) printf '%s' "${EDGE_UPDATE_REQUEST_PATH:-$EDGE_DIR/edge-update.request}" ;;
         *)                   return 1 ;;
     esac
 }
@@ -269,7 +275,7 @@ rewrite_managed_keys() {
         if [[ "$line" =~ ^([A-Z][A-Z0-9_]*)= ]]; then
             key=${BASH_REMATCH[1]}
             case "$key" in
-                EDGE_LISTEN|EDGE_HTTPS_LISTEN|EDGE_ADMIN_LISTEN|NODE_ID|NODE_REGION|PUBLIC_IP|CONTROL_URL|AGENT_URL|AGENT_TOKEN|WAF_RULEPACK_SECRET|CHALLENGE_SECRET|REDIS_URL)
+                EDGE_LISTEN|EDGE_HTTPS_LISTEN|EDGE_ADMIN_LISTEN|NODE_ID|NODE_REGION|PUBLIC_IP|CONTROL_URL|AGENT_URL|AGENT_TOKEN|WAF_RULEPACK_SECRET|CHALLENGE_SECRET|REDIS_URL|CERT_DIR|DISK_CACHE_DIR|LARGE_CACHE_DIR|ACCESS_LOG_PATH|EDGE_UPDATE_HELPER|EDGE_UPDATE_REQUEST_PATH)
                     if [[ -n "${!key:-}" ]]; then
                         printf '%s=%s\n' "$key" "${!key}" >> "$tmp"
                         seen="$seen$key "
@@ -281,7 +287,8 @@ rewrite_managed_keys() {
         printf '%s\n' "$line" >> "$tmp"
     done < "$CONF_FILE"
     for key in EDGE_LISTEN EDGE_HTTPS_LISTEN EDGE_ADMIN_LISTEN NODE_ID NODE_REGION PUBLIC_IP \
-        CONTROL_URL AGENT_URL AGENT_TOKEN WAF_RULEPACK_SECRET CHALLENGE_SECRET REDIS_URL; do
+        CONTROL_URL AGENT_URL AGENT_TOKEN WAF_RULEPACK_SECRET CHALLENGE_SECRET REDIS_URL \
+        CERT_DIR DISK_CACHE_DIR LARGE_CACHE_DIR ACCESS_LOG_PATH EDGE_UPDATE_HELPER EDGE_UPDATE_REQUEST_PATH; do
         if [[ -n "${!key:-}" && "$seen" != *" $key "* ]]; then
             printf '%s=%s\n' "$key" "${!key}" >> "$tmp"
         fi

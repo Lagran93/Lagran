@@ -1539,7 +1539,8 @@ curl -fsSL -o /tmp/lagran-edge-<version>-<release>.x86_64.rpm \
   注册生成的节点令牌；两者都由控制台自动填入，不需要手工拼。
 - 安装包以这些环境变量生成 `/etc/lagran/edge.env`（`root:lagran-edge 0640`），其余参数取
   `/usr/share/lagran-edge/edge.env.template` 的默认值（80 / 443 / 8081 监听、memory 缓存、
-  大对象缓存关闭、`WAF_RULEPACK_SECRET` 与控制面内置值一致等）。
+  大对象缓存关闭、`WAF_RULEPACK_SECRET` 与控制面内置值一致等）。模板与 `edge.env.example`
+  同构（相同的分节与注释），装好后可以直接对照 example 调整。
 - 公网 IP 同时决定 GeoDNS 返回的地址和默认的 `AGENT_URL`：控制台填了公网 IP 会自动补
   `http://<公网IP>:8081`，并把 `PUBLIC_IP` 一起写进安装命令；留空则由首次心跳按来源地址推导。
 - 安装完成后 `lagran-edge.service` 与 `lagran-edge-update.path` 自动启用；节点首次心跳后

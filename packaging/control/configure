@@ -1934,6 +1934,9 @@ write_config() {
             AGENT_TOKEN) value=$AGENT_TOKEN ;;
             WAF_RULEPACK_SECRET) value=$WAF_RULEPACK_SECRET ;;
             LAGRAN_UPDATE_REPO) value=${LAGRAN_UPDATE_REPO:-Lagran93/Lagran} ;;
+            LAGRAN_UPDATE_HELPER) value=/usr/bin/lagran-update ;;
+            LAGRAN_UPDATE_REQUEST_PATH) value=$STATE_DIR/update.request ;;
+            LAGRAN_UPDATE_STATUS_PATH) value=$STATE_DIR/update.status ;;
             ALLOW_REGISTER) value=$allow ;;
             CAPTCHA_ENABLED) value=$captcha ;;
             *) value=${line#*=} ;;
