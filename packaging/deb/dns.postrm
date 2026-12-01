@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+case "${1:-}" in
+    remove)
+        # configure 运行时生成的安装摘要不属于 deb payload。
+        rm -f /var/lib/lagran/dns-install-info.txt
+        ;;
+    purge)
+        rm -f /var/lib/lagran/dns-install-info.txt
+        rm -f /etc/lagran/dns.env
+        ;;
+esac
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+exit 0

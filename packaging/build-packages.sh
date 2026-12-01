@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 if [[ $# -ne 3 ]]; then
     echo "usage: $0 <release-tag> <lagran-control-binary> <output-dir>" >&2
-    echo "  edge binary: \$EDGE_BINARY, or lagran-edge next to the control binary" >&2
+    echo "  edge/dns binaries: \$EDGE_BINARY/\$DNS_BINARY, or lagran-edge/lagran-dns next to the control binary" >&2
     exit 2
 fi
 TAG=${1#v}
@@ -20,6 +20,15 @@ if [[ ! -f "$EDGE_BINARY" ]]; then
     exit 1
 fi
 EDGE_BINARY=$(realpath "$EDGE_BINARY")
+
+# 权威 DNS 包同样取 control 旁边的 lagran-dns。
+DNS_BINARY=${DNS_BINARY:-$(dirname "$BINARY")/lagran-dns}
+if [[ ! -f "$DNS_BINARY" ]]; then
+    echo "dns binary not found: $DNS_BINARY" >&2
+    echo "  put lagran-dns next to lagran-control, or set DNS_BINARY=/path/to/lagran-dns" >&2
+    exit 1
+fi
+DNS_BINARY=$(realpath "$DNS_BINARY")
 
 command -v dpkg-deb >/dev/null || { echo 'dpkg-deb is required' >&2; exit 1; }
 if ! command -v rpmbuild >/dev/null && [[ "${SKIP_RPM:-false}" != true ]]; then
@@ -82,6 +91,18 @@ sed "s/@VERSION@/$DEB_VERSION/" "$ROOT/packaging/deb/edge.control" > "$DEB_EDGE/
 printf '/etc/logrotate.d/lagran-edge\n' > "$DEB_EDGE/DEBIAN/conffiles"
 dpkg-deb --root-owner-group --build "$DEB_EDGE" "$OUTPUT/lagran-edge_${DEB_VERSION}_amd64.deb" >/dev/null
 
+# ---------------------------------------------------------------- Debian：dns
+DEB_DNS="$TMP/deb-dns"
+install -D -m 0755 "$DNS_BINARY" "$DEB_DNS/usr/bin/lagran-dns"
+install -D -m 0755 "$ROOT/packaging/dns/configure" "$DEB_DNS/usr/lib/lagran-dns/configure"
+install -D -m 0644 "$ROOT/packaging/dns/dns.env.template" "$DEB_DNS/usr/share/lagran-dns/dns.env.template"
+install -D -m 0644 "$ROOT/packaging/dns/lagran-dns.service" "$DEB_DNS/lib/systemd/system/lagran-dns.service"
+install -D -m 0755 "$ROOT/packaging/deb/dns.postinst" "$DEB_DNS/DEBIAN/postinst"
+install -D -m 0755 "$ROOT/packaging/deb/dns.prerm" "$DEB_DNS/DEBIAN/prerm"
+install -D -m 0755 "$ROOT/packaging/deb/dns.postrm" "$DEB_DNS/DEBIAN/postrm"
+sed "s/@VERSION@/$DEB_VERSION/" "$ROOT/packaging/deb/dns.control" > "$DEB_DNS/DEBIAN/control"
+dpkg-deb --root-owner-group --build "$DEB_DNS" "$OUTPUT/lagran-dns_${DEB_VERSION}_amd64.deb" >/dev/null
+
 # ---------------------------------------------------------------- RPM：control + edge
 if command -v rpmbuild >/dev/null; then
     TOP="$TMP/rpmbuild"
@@ -109,7 +130,14 @@ if command -v rpmbuild >/dev/null; then
     install -m 0644 "$ROOT/packaging/edge/logrotate.d/lagran-edge" "$TOP/SOURCES/lagran-edge.logrotate"
     install -m 0644 "$ROOT/packaging/rpm/lagran-edge.spec" "$TOP/SPECS/lagran-edge.spec"
 
-    for spec in lagran-control.spec lagran-edge.spec; do
+    # dns 的源文件
+    install -m 0755 "$DNS_BINARY" "$TOP/SOURCES/lagran-dns"
+    install -m 0755 "$ROOT/packaging/dns/configure" "$TOP/SOURCES/dns-configure"
+    install -m 0644 "$ROOT/packaging/dns/dns.env.template" "$TOP/SOURCES/dns.env.template"
+    install -m 0644 "$ROOT/packaging/dns/lagran-dns.service" "$TOP/SOURCES/lagran-dns.service"
+    install -m 0644 "$ROOT/packaging/rpm/lagran-dns.spec" "$TOP/SPECS/lagran-dns.spec"
+
+    for spec in lagran-control.spec lagran-edge.spec lagran-dns.spec; do
         rpmbuild -bb --define "_topdir $TOP" \
             --define "pkg_version $RPM_VERSION" --define "pkg_release $RPM_RELEASE" \
             "$TOP/SPECS/$spec" >/dev/null

@@ -1,0 +1,14 @@
+Package: lagran-dns
+Version: @VERSION@
+Section: net
+Priority: optional
+Architecture: amd64
+Depends: systemd, ca-certificates, passwd, iproute2, coreutils
+Maintainer: Lagran Team <maintainers@lagran.dev>
+Homepage: https://github.com/Lagran93/Lagran
+Description: Lagran CDN authoritative DNS (GeoDNS)
+ Serves authoritative DNS records for CDN domains and asks the control plane
+ for GeoDNS scheduling. DNS_LISTEN, DNS_ZONE, DNS_NS_NAME, DNS_NS_IP,
+ CONTROL_URL and AGENT_TOKEN may be passed as environment variables on the apt
+ command line; remaining settings come from
+ /usr/share/lagran-dns/dns.env.template.

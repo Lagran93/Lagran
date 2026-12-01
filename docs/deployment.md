@@ -1882,6 +1882,10 @@ isp      = 电信
 
 ### 6.2 `dns.env` 参数详解
 
+> 用 deb/rpm 包安装时，下表里的键可以直接作为环境变量传给 `apt` / `dnf`，其余键取
+> 包模板默认值；安装命令见 README「权威 DNS（Debian / RPM 包）」。包会创建
+> `lagran-dns` 用户、写入权限 0640 的 `/etc/lagran/dns.env` 并启用 systemd 服务。
+
 两台 DNS 使用**完全相同**的 Zone/NS 配置：
 
 ```bash

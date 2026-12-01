@@ -74,6 +74,99 @@
 
 ## 一键安装
 
+推荐用 GitHub Release 里的 deb/rpm 包安装控制面、边缘节点与权威 DNS：安装包直接从 github.com 下载，依赖、服务、升级与卸载都由包管理器负责。只有在没有包管理器、需要自定义安装路径，或要安装 DNS / 前端时，才使用下面的脚本安装（备用方式）。
+
+发布页：<https://github.com/Lagran93/Lagran/releases>
+
+### 控制面（Debian / RPM 包）
+
+Release 提供 `lagran-control` 的 deb 与 rpm 包（文件名带版本号）。包管理器会自动安装 PostgreSQL 与 Redis；首次安装会初始化本机数据库、启动服务、创建管理员并生成随机密码，无需传入环境变量。下面的命令自动取最新版本：
+
+```bash
+# Debian / Ubuntu
+curl -fsSL -o /tmp/lagran-control.deb \
+  "$(curl -fsSL https://api.github.com/repos/Lagran93/Lagran/releases/latest \
+     | grep -oE 'https://[^"]+/lagran-control_[^"]+_amd64\.deb' | head -n1)" \
+  && sudo apt install -y /tmp/lagran-control.deb
+
+# RHEL / Fedora / openSUSE（旧版可用 yum install）
+curl -fsSL -o /tmp/lagran-control.rpm \
+  "$(curl -fsSL https://api.github.com/repos/Lagran93/Lagran/releases/latest \
+     | grep -oE 'https://[^"]+/lagran-control-[^"]+\.x86_64\.rpm' | head -n1)" \
+  && sudo dnf install -y /tmp/lagran-control.rpm
+```
+
+- 命令通过 GitHub API 解析 `latest` release 的下载地址；预发布版本如果没标记为 latest，需要到发布页手动下载。
+- 已经手动下载好安装包时，直接 `sudo apt install ./lagran-control.deb` 或 `sudo dnf install ./lagran-control.rpm` 即可。
+
+安装结束时终端会显示控制台 URL、管理员用户名 `admin@lagrancdn.com` 和随机密码。请立即保存密码；安装器不会再次显示。Control 默认监听 `0.0.0.0:8080`，访问 `http://<服务器IP>:8080`；外部防火墙需允许该端口。PostgreSQL 和 Redis 仅使用本机服务。升级保留已有配置和管理员凭据；卸载保留配置和数据。
+
+DEB/RPM 将 control 和更新助手安装到 `/usr/bin`，systemd 配置位于发行版标准 unit 目录。
+
+### 边缘节点（Debian / RPM 包）
+
+Release 里同时提供 `lagran-edge` 的 deb 与 rpm 包（文件名带版本号）。节点身份在安装命令前用环境变量传入，其余参数取内置模板默认值。下面两条命令会取最新版本，也是首次接入的完整命令；控制台“添加节点”生成的是同款命令（URL 带具体版本号），填了公网 IP 时还会附加 `PUBLIC_IP`：
+
+```bash
+# Debian / Ubuntu
+curl -fsSL -o /tmp/lagran-edge.deb \
+  "$(curl -fsSL https://api.github.com/repos/Lagran93/Lagran/releases/latest \
+     | grep -oE 'https://[^"]+/lagran-edge_[^"]+_amd64\.deb' | head -n1)" \
+  && sudo env NODE_ID='edge-01' NODE_REGION='cn-east-1' \
+       CONTROL_URL='https://cdn.example.com' AGENT_TOKEN='<节点令牌>' \
+       apt install -y /tmp/lagran-edge.deb
+
+# RHEL / Fedora / openSUSE（旧版可用 yum install）
+curl -fsSL -o /tmp/lagran-edge.rpm \
+  "$(curl -fsSL https://api.github.com/repos/Lagran93/Lagran/releases/latest \
+     | grep -oE 'https://[^"]+/lagran-edge-[^"]+\.x86_64\.rpm' | head -n1)" \
+  && sudo env NODE_ID='edge-01' NODE_REGION='cn-east-1' \
+       CONTROL_URL='https://cdn.example.com' AGENT_TOKEN='<节点令牌>' \
+       dnf install -y /tmp/lagran-edge.rpm
+```
+
+- `NODE_ID`、`AGENT_TOKEN` 必填（控制台创建节点时生成）；`NODE_REGION` 默认 `local`，`CONTROL_URL` 默认 `http://127.0.0.1:8080`。
+- 用 `sudo env K=V ...` 而不是 `sudo K=V ...`：前者不依赖 sudoers 的 `setenv` 权限，环境变量能可靠地传给 `dpkg`/`rpm` 的安装脚本。
+- 四个值写入 `/etc/lagran/edge.env`（`root:lagran-edge 0640`），其余键取 `/usr/share/lagran-edge/edge.env.template` 默认值；已存在该文件时只更新这四个键，自定义项保持不变。
+- 可选覆盖：`EDGE_LISTEN`、`EDGE_HTTPS_LISTEN`、`EDGE_ADMIN_LISTEN`、`PUBLIC_IP`、`AGENT_URL`、`WAF_RULEPACK_SECRET`、`CHALLENGE_SECRET`、`REDIS_URL`、`LAGRAN_UPDATE_REPO`。
+- 包默认监听 `0.0.0.0:80`、`0.0.0.0:443`，管理面 `0.0.0.0:8081`（控制面要跨机回调，必须用防火墙限制到控制面来源）；`WAF_RULEPACK_SECRET` 默认与控制面内置值一致。
+- 安装后自动启用 `lagran-edge.service` 与 `lagran-edge-update.path`（控制台一键升级用），健康检查 `http://127.0.0.1:8081/__lagran/health`。
+- 安装脚本失败时包管理器返回非零；修正后重跑 `sudo /usr/lib/lagran-edge/configure` 即可（环境变量同样适用）。
+
+### 权威 DNS（Debian / RPM 包）
+
+Release 里同时提供 `lagran-dns` 的 deb 与 rpm 包（文件名带版本号）。DNS 只负责权威解析与 GeoDNS 调度，不依赖数据库；部署参数用环境变量传入，其余取模板默认值。下面的命令会取最新版本：
+
+```bash
+# Debian / Ubuntu
+curl -fsSL -o /tmp/lagran-dns.deb \
+  "$(curl -fsSL https://api.github.com/repos/Lagran93/Lagran/releases/latest \
+     | grep -oE 'https://[^"]+/lagran-dns_[^"]+_amd64\.deb' | head -n1)" \
+  && sudo env DNS_ZONE='cdn.example.com' DNS_NS_NAME='ns1.cdn.example.com' \
+       DNS_NS_IP='203.0.113.10' CONTROL_URL='https://console.example.com' \
+       AGENT_TOKEN='<控制面全局令牌>' \
+       apt install -y /tmp/lagran-dns.deb
+
+# RHEL / Fedora / openSUSE（旧版可用 yum install）
+curl -fsSL -o /tmp/lagran-dns.rpm \
+  "$(curl -fsSL https://api.github.com/repos/Lagran93/Lagran/releases/latest \
+     | grep -oE 'https://[^"]+/lagran-dns-[^"]+\.x86_64\.rpm' | head -n1)" \
+  && sudo env DNS_ZONE='cdn.example.com' DNS_NS_NAME='ns1.cdn.example.com' \
+       DNS_NS_IP='203.0.113.10' CONTROL_URL='https://console.example.com' \
+       AGENT_TOKEN='<控制面全局令牌>' \
+       dnf install -y /tmp/lagran-dns.rpm
+```
+
+- `AGENT_TOKEN` 是控制面的**全局** `AGENT_TOKEN`（不是边缘节点令牌），用于 `/api/v1/schedule`；与控制面同机安装时可省略，configure 会从 `/etc/lagran/control.env` 读取。
+- `DNS_ZONE` 默认 `edge.lagranedge.com`；`DNS_NS_NAME` 默认 `ns1.$DNS_ZONE`；`DNS_NS_IP` 必须是对外可解析的 glue IP（默认 `127.0.0.1` 只适合本机测试）。
+- 包默认监听 `0.0.0.0:53`（UDP/TCP），unit 已带 `CAP_NET_BIND_SERVICE`；配置写入 `/etc/lagran/dns.env`（`root:lagran-dns 0640`），其余键取 `/usr/share/lagran-dns/dns.env.template`。
+- systemd-resolved 占用 53 时，改 `DNS_LISTEN`（例如 `0.0.0.0:5353`）或关闭它的 stub 监听；防火墙需放行 UDP/TCP 53。
+- 改完配置执行 `sudo systemctl restart lagran-dns`；验证：`dig @127.0.0.1 <zone> SOA +short`。
+
+### 脚本安装（备用）
+
+`install.sh` 直接下载 Release 里的二进制和前端并安装，适合没有包管理器、需要自定义路径（`LAGRAN_PREFIX` / `LAGRAN_BIN_DIR`）或安装前端的场景。控制面、边缘节点与 DNS 优先使用上面的 deb/rpm；前端目前只有脚本安装。
+
 安装器按组件独立执行：
 
 ```bash
@@ -96,17 +189,6 @@ curl -fsSL https://raw.githubusercontent.com/Lagran93/Lagran/main/install.sh \
   | sudo env LAGRAN_REPO=Lagran93/Lagran bash -s -- frontend --with-caddy
 ```
 
-### Debian / RPM 包
-
-GitHub Release 同时提供 `lagran-control_<version>_amd64.deb` 和 `lagran-control-<version>*.rpm`。包管理器会自动安装 PostgreSQL 与 Redis；首次安装会初始化本机数据库、启动服务、创建管理员并生成随机密码，无需传入环境变量：
-
-```bash
-sudo apt install ./lagran-control_<version>_amd64.deb
-sudo dnf install ./lagran-control-<version>*.rpm
-# 旧版 RHEL/CentOS 可使用 yum install
-```
-
-安装结束时终端会显示控制台 URL、管理员用户名 `admin@lagrancdn.com` 和随机密码。请立即保存密码；安装器不会再次显示。Control 默认监听 `0.0.0.0:8080`，访问 `http://<服务器IP>:8080`；外部防火墙需允许该端口。PostgreSQL 和 Redis 仅使用本机服务。升级保留已有配置和管理员凭据；卸载保留配置和数据。
 脚本安装默认路径：
 
 ```text
@@ -116,34 +198,11 @@ sudo dnf install ./lagran-control-<version>*.rpm
 /var/lib/lagran       缓存、证书、运行数据
 ```
 
-DEB/RPM 将 control 和更新助手安装到 `/usr/bin`，systemd 配置位于发行版标准 unit 目录。
 查看全部参数：
 
 ```bash
 ./install.sh --help
 ```
-
-#### 边缘节点包
-
-Release 里同时提供 `lagran-edge_<version>_amd64.deb` 和 `lagran-edge-<version>*.rpm`。节点身份在安装命令前用环境变量传入，其余参数取内置模板默认值：
-
-```bash
-sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
-  CONTROL_URL=https://cdn.example.com AGENT_TOKEN='<节点令牌>' \
-  apt install ./lagran-edge_<version>_amd64.deb
-
-sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
-  CONTROL_URL=https://cdn.example.com AGENT_TOKEN='<节点令牌>' \
-  dnf install -y ./lagran-edge-<version>*.rpm
-```
-
-- `NODE_ID`、`AGENT_TOKEN` 必填（控制台创建节点时生成）；`NODE_REGION` 默认 `local`，`CONTROL_URL` 默认 `http://127.0.0.1:8080`。
-- 用 `sudo env K=V ...` 而不是 `sudo K=V ...`：前者不依赖 sudoers 的 `setenv` 权限，环境变量能可靠地传给 `dpkg`/`rpm` 的安装脚本。
-- 四个值写入 `/etc/lagran/edge.env`（`root:lagran-edge 0640`），其余键取 `/usr/share/lagran-edge/edge.env.template` 默认值；已存在该文件时只更新这四个键，自定义项保持不变。
-- 可选覆盖：`EDGE_LISTEN`、`EDGE_HTTPS_LISTEN`、`EDGE_ADMIN_LISTEN`、`PUBLIC_IP`、`AGENT_URL`、`WAF_RULEPACK_SECRET`、`CHALLENGE_SECRET`、`REDIS_URL`、`LAGRAN_UPDATE_REPO`。
-- 包默认监听 `0.0.0.0:80`、`0.0.0.0:443`，管理面 `0.0.0.0:8081`（控制面要跨机回调，必须用防火墙限制到控制面来源）；`WAF_RULEPACK_SECRET` 默认与控制面内置值一致。
-- 安装后自动启用 `lagran-edge.service` 与 `lagran-edge-update.path`（控制台一键升级用），健康检查 `http://127.0.0.1:8081/__lagran/health`。
-- 安装脚本失败时包管理器返回非零；修正后重跑 `sudo /usr/lib/lagran-edge/configure` 即可（环境变量同样适用）。
 
 ### 大文件缓存
 
@@ -456,13 +515,13 @@ lagran_large_cache_min_free_bytes
 
 更新助手会下载 Release、校验 `SHA256SUMS`、备份旧二进制、替换文件并重启服务。
 
-旧版 Edge 缺少 `/__lagran/update` 或 update helper 时，在每个边缘节点重新执行：
+旧版 Edge 缺少 `/__lagran/update` 或 update helper 时，在每个边缘节点用 deb/rpm 重新安装，或用脚本重装：
 
 ```bash
 ./install.sh edge
 ```
 
-旧版控制面缺少更新助手时，重新执行：
+旧版控制面缺少更新助手时，用 deb/rpm 重新安装，或用脚本重装：
 
 ```bash
 ./install.sh control
