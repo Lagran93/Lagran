@@ -1512,69 +1512,44 @@ RUST_LOG=edge=info,tower_http=warn
 | `CC_SYNC_INTERVAL` | 否 | `5` | 跨节点共享 CC 封禁拉取间隔（秒，最小 2）。 |
 | `RUST_LOG` | 否 | `edge=debug,tower_http=info` | 日志级别。注意二进制自身的目标是 `lagran_edge`，只写 `edge=...` 会过滤掉它（启动摘要、CC 跨节点状态、优雅关闭都会消失，而 `edge::cache` 等库日志照常输出）。要看到全部，用 `lagran_edge=info,edge=info,tower_http=info`。 |
 
-### 5.2.1 用「新增 Edge 向导」生成 edge.env
+### 5.2.1 用 deb/rpm 包接入 Edge 节点
 
-控制台左侧「边缘节点 → 新增节点」提供五步向导，按节点硬件生成一份可直接落地的
-`edge.env`，适合不想手算缓存容量和超时参数的运维者：
-
-1. **节点身份**：节点名称、区域、公网 IP 与部署方式。选择「控制面在另一台机器」时，
-   向导把 `AGENT_URL` 设为 `http://<公网IP>:8081`，并让 `EDGE_ADMIN_LISTEN` 跟随它
-   绑定到该 IP 的 8081（不会生成 `0.0.0.0`）；选择「同机」时两者都使用
-   `127.0.0.1:8081`。管理端口仍需用防火墙限制到控制面来源。
-2. **硬件画像**：CPU / 内存 / 磁盘 / 磁盘类型 / 出口带宽 / 业务类型，以及节点角色
-   （普通边缘或 Origin Shield）。Shield 会自动写入 `EDGE_SHIELD_DISABLED=true`。
-3. **容量规划**：展示每个容量参数的推导依据（L1/L2/L3 缓存、分片、回源超时等）。
-   双击「取值」列可直接修改数值参数或大对象缓存开关；字节类参数支持 `1M` / `4M` / `1G`
-   写法（1M = 1024×1024 字节）。点击输入框外部或按 Enter 确认，Esc 取消。修改值会随
-   节点画像保存，详情页和后续生成的配置都会沿用。
-4. **生成配置**：注册节点并展示节点令牌。`CONTROL_URL` 由控制面按
-   `CONTROL_PUBLIC_URL`（或请求 Host）解析，不会再误用浏览器地址。该步骤只保留
-   一个「一键安装命令」和「下载 edge.env」按钮：命令用节点令牌从
-   `GET /api/v1/edge/config?edge=<NODE_ID>` 拉取配置到 `/etc/lagran/edge.env`，
-   再执行 `install.sh edge` 并重启；令牌和节点名已经替换成本节点的值。
-5. **上线验证**：轮询节点状态，并给出节点侧 `check-config` / 健康检查 / journalctl 命令。
-
-向导会：
-- 把每个值钳制到 `apps/edge/src/config/mod.rs` 接受的范围，避免 Edge 启动时静默改写；
-- 自动生成 `CHALLENGE_SECRET` 并写入节点画像，后续节点会复用它，避免跨节点质询失败；
-- 从已有节点复用 `REDIS_URL` / `CHALLENGE_SECRET` / `WAF_RULEPACK_SECRET`；
-- 在控制面没有配置 `WAF_RULEPACK_SECRET` 时给出明确警告（此时 Edge 会拒绝签名规则包）。
-
-生成的文件可以直接替换 `/etc/lagran/edge.env`：
+控制台左侧「边缘节点 → 添加 Edge 节点」只需要两个输入：节点名称（`NODE_ID`）和区域
+（`NODE_REGION`）。注册后控制台返回节点令牌，并生成 apt / dnf 一键安装命令：
 
 ```bash
-sudo install -m 600 ./edge-<节点名>.env /etc/lagran/edge.env
-sudo sh -c 'set -a; . /etc/lagran/edge.env; set +a; exec /opt/lagran/bin/lagran-edge check-config'
-sudo systemctl restart lagran-edge
+# Debian / Ubuntu
+curl -fsSL -o /tmp/lagran-edge_<version>_amd64.deb \
+  'https://github.com/<repo>/releases/download/v<version>/lagran-edge_<version>_amd64.deb' \
+  && sudo env NODE_ID='edge-hk-01' NODE_REGION='cn-hongkong' \
+       CONTROL_URL='https://console.example.com' AGENT_TOKEN='<节点令牌>' \
+       apt install -y /tmp/lagran-edge_<version>_amd64.deb
+
+# RHEL / Fedora / openSUSE
+curl -fsSL -o /tmp/lagran-edge-<version>-<release>.x86_64.rpm \
+  'https://github.com/<repo>/releases/download/v<version>/lagran-edge-<version>-<release>.x86_64.rpm' \
+  && sudo env NODE_ID='edge-hk-01' NODE_REGION='cn-hongkong' \
+       CONTROL_URL='https://console.example.com' AGENT_TOKEN='<节点令牌>' \
+       dnf install -y /tmp/lagran-edge-<version>-<release>.x86_64.rpm
 ```
 
-> 向导只负责生成文件；`install.sh edge` 在发现 `/etc/lagran/edge.env` 已存在时不会覆盖它，
-> 因此也可以先放配置再补装二进制。
+- `CONTROL_URL` 由控制面按 `CONTROL_PUBLIC_URL`（或请求 Host）解析，`AGENT_TOKEN` 是本次
+  注册生成的节点令牌；两者都由控制台自动填入，不需要手工拼。
+- 安装包以这四个环境变量生成 `/etc/lagran/edge.env`（`root:lagran-edge 0640`），其余参数取
+  `/usr/share/lagran-edge/edge.env.template` 的默认值（80/8081 监听、memory 缓存、大对象
+  缓存关闭等）。
+- 安装完成后 `lagran-edge.service` 与 `lagran-edge-update.path` 自动启用；节点首次心跳后
+  约 15 秒在列表中变为在线。
+- 需要覆盖默认值时，在同一个 `sudo env` 里追加 `EDGE_LISTEN`、`EDGE_ADMIN_LISTEN`、
+  `PUBLIC_IP`、`AGENT_URL`、`REDIS_URL`、`WAF_RULEPACK_SECRET`、`CHALLENGE_SECRET`
+  （例如 GeoDNS 需要 `PUBLIC_IP=203.0.113.21`）。
+- 已经存在 `/etc/lagran/edge.env` 时只更新显式传入的键，其余内容和自定义项保留。
+- 安装脚本失败时包管理器返回非零；修正后重新执行
+  `sudo /usr/lib/lagran-edge/configure`（环境变量同样生效）。
 
-#### 节点拉取自身配置
-
-向导保存节点画像时，会把渲染好的 `edge.env` 一并存入该节点的 `edge_profile`。
-节点可以用自己的令牌拉取：
-
-```bash
-curl -fsSL   -H "X-Lagran-Agent-Token: <节点令牌>"   "https://console.example.com/api/v1/edge/config?edge=<NODE_ID>"   -o /etc/lagran/edge.env
-```
-
-接口行为：
-
-| 情况 | 返回 |
-|---|---|
-| 令牌有效且 `edge` 与令牌绑定的节点一致 | `200 text/plain`，响应带 `Cache-Control: no-store` |
-| 缺少/无效令牌 | `401` |
-| `edge` 与令牌绑定的节点不一致 | `403` |
-| 节点不存在 | `404` |
-| 节点没有保存过渲染后的配置文件 | `409`（重新保存一次节点画像即可） |
-
-返回内容包含节点令牌和共享 WAF/质询密钥，必须只通过受控通道传输。控制台的节点
-列表/详情接口不再返回渲染后的 `env`，只有这个按节点令牌鉴权的接口会返回，且响应带
-`Cache-Control: no-store`；节点侧安装命令用 `umask 077` 写文件，避免配置文件短暂
-处于全局可读状态。旧节点如果没有保存过渲染配置，在控制台节点详情里点一次
-「保存画像」，或重新走一遍向导即可补齐。
+> 控制面不再生成或存储 `edge.env`，也不再提供按节点令牌拉取配置的 `/edge/config`
+> 接口；节点配置完全由安装包在本地生成。节点详情页仍会展示当前令牌和同一组安装命令，
+> 便于重装或换机。
 
 ### 5.2.2 管理面 TLS（自签证书示例）
 

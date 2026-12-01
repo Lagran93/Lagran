@@ -31,7 +31,7 @@
         </button>
         <NuxtLink to="/nodes/onboard" class="btn btn-default">
           <AppIcon name="zap" :size="15" />
-          新增 Edge 向导
+          添加 Edge 节点
         </NuxtLink>
       </div>
     </div>
@@ -146,14 +146,14 @@
       </div>
 
       <EmptyState v-else-if="!nodes.length" icon="node" title="还没有边缘节点"
-        text="先用「新增 Edge 向导」按服务器硬件生成适配的 edge.env；注册节点后在服务器上应用该配置并启动，约 15 秒自动上线。">
+        text="点击「添加 Edge 节点」生成 apt / dnf 一键安装命令，在节点上执行后约 15 秒自动上线。">
         <NuxtLink to="/nodes/onboard" class="btn btn-primary btn-sm">
-          打开新增 Edge 向导
+          添加 Edge 节点
         </NuxtLink>
       </EmptyState>
     </div>
 
-    <!-- 编辑节点（新增统一走「新增 Edge 向导」） -->
+    <!-- 编辑节点（新增统一走「添加 Edge 节点」） -->
     <BaseModal v-model="formOpen" title="编辑节点" confirm-text="保存修改" :loading="saving"
       @confirm="submitForm">
       <div class="form-col">
@@ -214,10 +214,9 @@
           </div>
           <div class="field span-2">
             <label class="field-label">Agent 地址</label>
-            <input :value="form.agent_url" class="input mono" readonly />
+            <input v-model="form.agent_url" class="input mono" placeholder="http://203.0.113.7:8081" />
             <span class="field-hint">
-              控制面回调地址必须与 EDGE_ADMIN_LISTEN 成对修改；请到「详情 → 调整硬件画像」维护，
-              保存时会校验端口并同步更新节点。
+              首个心跳会按来源地址自动推导；控制面经过反向代理、或节点在 NAT 后面时在这里手工覆盖。
             </span>
           </div>
         </div>
@@ -313,207 +312,21 @@
           </button>
         </div>
 
-        <div class="section-title">edge.env 配置文件</div>
-        <div v-if="!detailProfileStored" class="alert alert-info">
-          <AppIcon name="info" :size="16" class="icon" />
-          <span>
-            该节点没有硬件画像（未通过「新增 Edge 向导」接入），下面按默认画像生成。
-            在下方调整并保存后，详情页会按这台机器的实际配置复现文件。
-          </span>
-        </div>
-        <div v-if="detailListenerWarning || detailCallbackWarning" class="alert alert-warning">
-          <AppIcon name="alert" :size="16" class="icon" />
-          <span>{{ detailListenerWarning || detailCallbackWarning }}</span>
-        </div>
-        <div class="env-head">
-          <span class="mono env-hardware">{{ detailHardwareSummary }}</span>
-          <span class="spacer" />
-          <button class="btn btn-text btn-sm" type="button" @click="copy(detailEnv, 'edge.env')">
-            <AppIcon name="copy" :size="14" />
+        <div class="section-title">一键安装命令</div>
+        <div class="command-box">
+          <pre class="mono">{{ detail.commands.apt }}</pre>
+          <button class="btn btn-default btn-sm copy-float" type="button"
+            @click="copy(detail.commands.apt, 'apt 命令')">
             复制
           </button>
-          <button class="btn btn-text btn-sm" type="button" @click="downloadDetailEnv">
-            下载 edge.env
+        </div>
+        <div class="command-box" style="margin-top: 10px">
+          <pre class="mono">{{ detail.commands.dnf }}</pre>
+          <button class="btn btn-default btn-sm copy-float" type="button"
+            @click="copy(detail.commands.dnf, 'dnf 命令')">
+            复制
           </button>
         </div>
-        <div class="command-box env-box">
-          <pre class="mono">{{ detailEnv }}</pre>
-        </div>
-
-        <div v-if="detailPlan.warnings.length" class="alert alert-warning">
-          <AppIcon name="alert" :size="16" class="icon" />
-          <div class="alert-list">
-            <span v-for="w in detailPlan.warnings" :key="w">{{ w }}</span>
-          </div>
-        </div>
-
-        <details class="drawer-details">
-          <summary>调整硬件画像（保存后写入节点）</summary>
-          <div class="profile-grid">
-            <label class="profile-field">
-              <span>CPU 核数</span>
-              <input v-model.number="detailProfile.hardware.cpuCores" class="input" type="number" min="1" max="128" />
-            </label>
-            <label class="profile-field">
-              <span>内存（GiB）</span>
-              <input v-model.number="detailProfile.hardware.memoryGb" class="input" type="number" min="1" max="512" />
-            </label>
-            <label class="profile-field">
-              <span>缓存磁盘（GiB）</span>
-              <input v-model.number="detailProfile.hardware.diskGb" class="input" type="number" min="0" max="100000" />
-            </label>
-            <label class="profile-field">
-              <span>磁盘类型</span>
-              <select
-                class="select"
-                :value="detailProfile.hardware.diskType"
-                @change="setDetailDiskType(($event.target as HTMLSelectElement).value)"
-              >
-                <option value="nvme">NVMe SSD</option>
-                <option value="sata-ssd">SATA SSD</option>
-                <option value="hdd">机械盘 HDD</option>
-              </select>
-            </label>
-            <label class="profile-field">
-              <span>出口带宽（Mbps）</span>
-              <input v-model.number="detailProfile.hardware.bandwidthMbps" class="input" type="number" min="0" max="100000" />
-            </label>
-            <label class="profile-field">
-              <span>业务类型</span>
-              <select
-                class="select"
-                :value="detailProfile.hardware.workload"
-                @change="setDetailWorkload(($event.target as HTMLSelectElement).value)"
-              >
-                <option value="web">网页 / 小文件</option>
-                <option value="mixed">混合业务</option>
-                <option value="video">视频 / 大文件点播</option>
-              </select>
-            </label>
-            <label class="profile-field">
-              <span>节点角色</span>
-              <select
-                class="select"
-                :value="detailProfile.hardware.role"
-                @change="setDetailRole(($event.target as HTMLSelectElement).value)"
-              >
-                <option value="edge">普通边缘节点</option>
-                <option value="shield">Origin Shield</option>
-              </select>
-            </label>
-            <label class="profile-field span-2 checkbox">
-              <input v-model="detailProfile.hardware.sharedRedis" type="checkbox" />
-              <span>使用共享 Redis（区域实例即可）</span>
-            </label>
-            <label class="profile-field span-2 checkbox">
-              <input v-model="detailProfile.infra.httpsEnabled" type="checkbox" />
-              <span>启用 HTTPS 监听</span>
-            </label>
-            <label class="profile-field">
-              <span>HTTP 监听（EDGE_LISTEN）</span>
-              <input v-model="detailProfile.infra.httpListen" class="input mono" placeholder="0.0.0.0:80" />
-            </label>
-            <label class="profile-field">
-              <span>HTTPS 监听</span>
-              <input
-                v-model="detailProfile.infra.httpsListen"
-                class="input mono"
-                :disabled="!detailProfile.infra.httpsEnabled"
-                placeholder="0.0.0.0:443"
-              />
-            </label>
-            <label class="profile-field">
-              <span>管理面监听（EDGE_ADMIN_LISTEN）</span>
-              <input v-model="detailProfile.infra.adminListen" class="input mono" placeholder="0.0.0.0:8081" />
-            </label>
-            <label class="profile-field span-2">
-              <span>AGENT_URL（控制面回调）</span>
-              <input
-                v-model="detailProfile.infra.agentUrl"
-                class="input mono"
-                :placeholder="detail.node?.agent_url || 'http://<控制面可达地址>:8081'"
-              />
-              <em class="profile-note">
-                必须指向管理面端口且控制面可达；与 EDGE_ADMIN_LISTEN 端口不一致会让 purge / 证书 / ACME 回调失败。
-              </em>
-            </label>
-            <label class="profile-field">
-              <span>CACHE_BACKEND</span>
-              <select
-                class="select"
-                :value="detailProfile.infra.cacheBackend"
-                @change="setDetailCacheBackend(($event.target as HTMLSelectElement).value)"
-              >
-                <option v-for="(label, value) in CACHE_BACKEND_LABEL" :key="value" :value="value">
-                  {{ label }}
-                </option>
-              </select>
-            </label>
-            <label class="profile-field">
-              <span>REDIS_URL</span>
-              <input
-                v-model="detailProfile.infra.redisUrl"
-                class="input mono"
-                placeholder="redis://127.0.0.1:6379/0"
-              />
-            </label>
-            <label class="profile-field span-2">
-              <span>CACHE_REDIS_URL（留空复用 REDIS_URL）</span>
-              <input
-                v-model="detailProfile.infra.cacheRedisUrl"
-                class="input mono"
-                placeholder="redis://127.0.0.1:6379/1"
-              />
-              <em class="profile-note">仅 CACHE_BACKEND=redis 时启用；含密码的地址会随画像存储。</em>
-            </label>
-            <label class="profile-field">
-              <span>CHALLENGE_SECRET</span>
-              <input
-                v-model="detailProfile.infra.challengeSecret"
-                class="input mono"
-                type="password"
-                autocomplete="off"
-                placeholder="各节点必须一致"
-              />
-            </label>
-            <label class="profile-field">
-              <span>WAF_RULEPACK_SECRET</span>
-              <input
-                v-model="detailProfile.infra.wafRulepackSecret"
-                class="input mono"
-                type="password"
-                autocomplete="off"
-                placeholder="与控制面一致"
-              />
-            </label>
-            <em class="profile-note span-2">
-              两个密钥都会随硬件画像存储在控制面，仅管理员可读取；留空则文件里保留注释占位。
-            </em>
-          </div>
-          <div class="flex-between profile-actions">
-            <span class="text-muted" style="font-size: 12px">
-              Sizing: {{ humanBytes(detailPlan.metrics.memoryCacheBytes) }} 内存缓存
-              <template v-if="detailPlan.metrics.largeCacheEnabled">
-                · {{ humanBytes(detailPlan.metrics.largeCacheBytes) }} 大对象缓存
-              </template>
-              <template v-if="detailHasOverrides"> · 含手工参数</template>
-            </span>
-            <span class="profile-actions-right">
-              <button
-                v-if="detailHasOverrides"
-                class="btn btn-default btn-sm"
-                type="button"
-                :disabled="savingProfile"
-                @click="clearDetailOverrides"
-              >
-                清除手工参数
-              </button>
-              <button class="btn btn-default btn-sm" type="button" :disabled="savingProfile" @click="saveDetailProfile">
-                {{ savingProfile ? '保存中…' : '保存画像' }}
-              </button>
-            </span>
-          </div>
-        </details>
       </div>
     </BaseDrawer>
     <!-- 调度测试 -->
@@ -671,25 +484,6 @@
 <script setup lang="ts">
 import { copyText } from '~/utils/clipboard'
 import { friendlyErrorMessage } from '~/utils/friendlyError'
-import {
-  CACHE_BACKEND_LABEL,
-  EDGE_PROFILE_DEFAULTS,
-  humanBytes,
-  isValidListen,
-  isValidSocketAddr,
-  parseEdgeProfile,
-  recommendEdgeConfig,
-  renderEdgeEnvFile,
-  serializeEdgeProfile,
-  splitListen,
-  summarizeHardware,
-  type EdgeCacheBackend,
-  type EdgeDiskType,
-  type EdgeNodeRole,
-  type EdgeProfile,
-  type EdgeWorkload,
-} from '~/utils/edgeSizing'
-
 const api = useApi()
 const toast = useToast()
 const { ask } = useConfirm()
@@ -700,6 +494,8 @@ interface NodeDetail {
   token: string
   /** Server-resolved control-plane base URL (CONTROL_PUBLIC_URL / Host). */
   control_url?: string
+  /** apt / dnf one-liners rendered by the control plane. */
+  commands: { apt: string; dnf: string }
 }
 
 const nodes = ref<any[]>([])
@@ -736,150 +532,6 @@ const dnsForm = ref({ name: 'cname.lagranedge.com', ip: '' })
 
 const detailOpen = ref(false)
 const detail = ref<NodeDetail | null>(null)
-
-// The wizard stores its hardware profile on the node, so the drawer can rebuild
-// the same edge.env. Nodes registered without one fall back to the defaults and
-// can be filled in here.
-const detailProfile = ref<EdgeProfile>(cloneProfile(EDGE_PROFILE_DEFAULTS))
-const detailProfileStored = ref(false)
-const savingProfile = ref(false)
-
-/**
- * Deep copy of the default profile.
- *
- * `structuredClone` would do, but a typed factory keeps the copy in sync with
- * the interface if a field is ever added, and it avoids relying on a global that
- * is not available in every embedded webview the console is opened in.
- */
-function cloneProfile(profile: EdgeProfile): EdgeProfile {
-  return {
-    hardware: { ...profile.hardware },
-    infra: { ...profile.infra },
-    sizing: profile.sizing
-      ? { ...profile.sizing, itemValues: { ...(profile.sizing.itemValues ?? {}) } }
-      : undefined,
-    env: profile.env ?? '',
-  }
-}
-
-/** `<select>` yields a plain string; narrow it back to the union it belongs to. */
-function setDetailDiskType(value: string) {
-  detailProfile.value.hardware.diskType = value as EdgeDiskType
-}
-
-function setDetailWorkload(value: string) {
-  detailProfile.value.hardware.workload = value as EdgeWorkload
-}
-
-function setDetailRole(value: string) {
-  detailProfile.value.hardware.role = value as EdgeNodeRole
-}
-
-function setDetailCacheBackend(value: string) {
-  detailProfile.value.infra.cacheBackend = value as EdgeCacheBackend
-}
-
-const detailPlan = computed(() =>
-  recommendEdgeConfig(detailProfile.value.hardware, {
-    // Capacity-table overrides saved by the wizard, then the drawer's own
-    // backend/Redis context.
-    ...(detailProfile.value.sizing ?? {}),
-    cacheBackend: detailProfile.value.infra.cacheBackend,
-    redisConfigured: Boolean(
-      detailProfile.value.infra.redisUrl.trim() || detailProfile.value.infra.cacheRedisUrl.trim(),
-    ),
-  }),
-)
-const detailHardwareSummary = computed(() => summarizeHardware(detailProfile.value.hardware))
-
-const detailHasOverrides = computed(() => {
-  const sizing = detailProfile.value.sizing
-  return Boolean(
-    sizing &&
-      ((sizing.itemValues && Object.keys(sizing.itemValues).length > 0) ||
-        sizing.largeCacheGiB !== undefined),
-  )
-})
-
-/**
- * The control plane calls `AGENT_URL`; the edge binds `EDGE_ADMIN_LISTEN`.
- * A port mismatch keeps heartbeats green while purge/cert/ACME fail, so it is
- * surfaced before the operator copies the file.
- */
-const detailListenerWarning = computed(() => {
-  if (!isValidSocketAddr(detailProfile.value.infra.adminListen.trim())) {
-    return 'EDGE_ADMIN_LISTEN 必须是 IP:端口（不能写主机名），例如 0.0.0.0:8081。'
-  }
-  if (!isValidListen(detailProfile.value.infra.httpListen.trim())) {
-    return 'EDGE_LISTEN 格式应为 IP/主机:端口，例如 0.0.0.0:80。'
-  }
-  if (
-    detailProfile.value.infra.httpsEnabled &&
-    !isValidListen(detailProfile.value.infra.httpsListen.trim())
-  ) {
-    return 'HTTPS 监听地址格式应为 IP/主机:端口，例如 0.0.0.0:443。'
-  }
-  return ''
-})
-
-const detailCallbackWarning = computed(() => {
-  const agent = detailProfile.value.infra.agentUrl.trim()
-  const admin = splitListen(detailProfile.value.infra.adminListen)
-  if (!agent || !admin) return ''
-  try {
-    const url = new URL(agent)
-    const port = url.port || (url.protocol === 'https:' ? '443' : '80')
-    const agentHost = url.hostname.replace(/^\[/, '').replace(/\]$/, '').toLowerCase()
-    const adminHost = admin.host.replace(/^\[/, '').replace(/\]$/, '').toLowerCase()
-    const loopback = (host: string) =>
-      host === 'localhost' || host === '::1' || host.startsWith('127.')
-    if (port !== admin.port) {
-      return `AGENT_URL 端口 ${port} 与 EDGE_ADMIN_LISTEN 端口 ${admin.port} 不一致，purge / 证书 / ACME 回调会失败。`
-    }
-    if (loopback(adminHost) && !loopback(agentHost)) {
-      return '管理面只监听回环地址，但 AGENT_URL 使用非回环地址，控制面无法回调。'
-    }
-    if (!loopback(adminHost) && loopback(agentHost)) {
-      return 'AGENT_URL 指向回环地址，跨机控制面无法回调。'
-    }
-  } catch {
-    return 'AGENT_URL 不是合法的 http(s) 地址。'
-  }
-  return ''
-})
-
-const detailEnv = computed(() => {
-  if (!detail.value) return ''
-  const node = detail.value.node || {}
-  return renderEdgeEnvFile({
-    nodeId: node.name || '',
-    region: node.region || '',
-    publicIp: node.public_ip || '',
-    // Prefer the stored profile (the wizard derives it from EDGE_ADMIN_LISTEN);
-    // fall back to the value the node reported on its heartbeat.
-    agentUrl:
-      detailProfile.value.infra.agentUrl.trim() ||
-      node.agent_url ||
-      (node.public_ip ? `http://${node.public_ip}:8081` : ''),
-    token: detail.value.token || '',
-    // The API resolves CONTROL_PUBLIC_URL / the request Host; the browser
-    // origin is only a fallback for older control planes.
-    controlUrl:
-      detail.value.control_url || (import.meta.client ? window.location.origin : ''),
-    httpListen: detailProfile.value.infra.httpListen,
-    adminListen: detailProfile.value.infra.adminListen,
-    httpsEnabled: detailProfile.value.infra.httpsEnabled,
-    httpsListen: detailProfile.value.infra.httpsListen,
-    // Every value that changes the file comes from the profile so the drawer
-    // matches the wizard; only AGENT_TOKEN comes from the node record.
-    redisUrl: detailProfile.value.infra.redisUrl,
-    cacheRedisUrl: detailProfile.value.infra.cacheRedisUrl,
-    challengeSecret: detailProfile.value.infra.challengeSecret,
-    wafRulepackSecret: detailProfile.value.infra.wafRulepackSecret,
-    hardware: detailProfile.value.hardware,
-    plan: detailPlan.value,
-  })
-})
 
 let timer: ReturnType<typeof setInterval> | null = null
 
@@ -1022,6 +674,14 @@ async function runDnsTest() {
   }
 }
 
+/** 0 是合法权重；只有输入框留空时才回落到默认值。 */
+function weightOr(value: unknown): number {
+  if (value === '' || value === null || value === undefined) return 100
+  const n = Number(value)
+  if (!Number.isFinite(n)) return 100
+  return Math.min(1000, Math.max(0, Math.round(n)))
+}
+
 async function submitForm() {
   formError.value = ''
   if (!form.value.name.trim()) {
@@ -1032,14 +692,14 @@ async function submitForm() {
   try {
     const payload = {
       region: form.value.region.trim(),
-      // AGENT_URL is managed next to EDGE_ADMIN_LISTEN in the detail drawer;
-      // editing it here alone would silently disagree with the stored profile.
+      // 心跳会自动推导，这里允许手工覆盖（反代 / NAT 场景）。
+      agent_url: form.value.agent_url.trim(),
       public_ip: form.value.public_ip.trim(),
       country: form.value.country.trim().toUpperCase() || 'CN',
       province: form.value.province.trim(),
       city: form.value.city.trim(),
       isp: form.value.isp.trim(),
-      weight: Number(form.value.weight) || 100,
+      weight: weightOr(form.value.weight),
     }
     if (!editing.value) return
     await api.put(`/api/v1/nodes/${editing.value.id}`, payload)
@@ -1059,71 +719,11 @@ async function openDetail(node: any) {
   detail.value = null
   detailOpen.value = true
   try {
-    const res = await api.get<NodeDetail>(`/api/v1/nodes/${node.id}`)
-    detail.value = res
-    // Parse the stored profile defensively; anything unreadable falls back to
-    // the defaults instead of breaking the drawer.
-    const stored = parseEdgeProfile((res.node as any)?.edge_profile)
-    detailProfile.value = stored ?? cloneProfile(EDGE_PROFILE_DEFAULTS)
-    detailProfileStored.value = stored !== null
-    // Profiles written before `agentUrl` was stored fall back to the value the
-    // node already reported, so saving the drawer does not blank the callback.
-    if (!detailProfile.value.infra.agentUrl) {
-      detailProfile.value.infra.agentUrl = (res.node as any)?.agent_url || ''
-    }
+    detail.value = await api.get<NodeDetail>(`/api/v1/nodes/${node.id}`)
   } catch (e: any) {
     detailOpen.value = false
     toast.error(e?.data?.error || '读取节点详情失败')
   }
-}
-
-/** Persist the drawer's hardware edits so the file survives a page reload. */
-function clearDetailOverrides() {
-  detailProfile.value.sizing = {}
-  void saveDetailProfile()
-}
-
-async function saveDetailProfile() {
-  const node = detail.value?.node
-  if (!node?.id) return
-  const problem = detailListenerWarning.value || detailCallbackWarning.value
-  if (problem) {
-    toast.error(problem)
-    return
-  }
-  savingProfile.value = true
-  try {
-    await api.put(`/api/v1/nodes/${node.id}`, {
-      // Keep the node's callback URL in agreement with the profile; otherwise
-      // the control plane keeps calling an address the edge no longer binds.
-      agent_url: detailProfile.value.infra.agentUrl.trim(),
-      max_bandwidth_mbps: Math.round(Number(detailProfile.value.hardware.bandwidthMbps) || 0),
-      edge_profile: serializeEdgeProfile({
-        ...detailProfile.value,
-        // Keep the API-served copy of edge.env in step with the drawer.
-        env: detailEnv.value,
-      }),
-    })
-    detailProfileStored.value = true
-    toast.success('硬件画像已保存，配置已按新画像重算')
-    await load()
-  } catch (e: any) {
-    toast.error(e?.data?.error || '保存硬件画像失败')
-  } finally {
-    savingProfile.value = false
-  }
-}
-
-function downloadDetailEnv() {
-  if (!import.meta.client || !detailEnv.value) return
-  const name = detail.value?.node?.name || 'edge'
-  const blob = new Blob([detailEnv.value], { type: 'text/plain;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `edge-${name}.env`
-  a.click()
-  URL.revokeObjectURL(url)
 }
 
 async function upgrade(node: any) {
@@ -1263,87 +863,10 @@ onUnmounted(() => {
 
 /* edge.env view in the node drawer: the file is long, so it scrolls inside a
    fixed-height box instead of stretching the drawer. */
-.env-head {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.env-hardware {
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
-.command-box.env-box {
-  max-height: 360px;
-  overflow: auto;
-}
-
-.drawer-details {
-  padding: 10px 12px;
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius);
-}
-
-.drawer-details summary {
-  cursor: pointer;
-  font-size: 12.5px;
-  color: var(--text-2);
-  user-select: none;
-}
-
-.drawer-details[open] summary {
-  margin-bottom: 10px;
-}
-
-.profile-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 10px;
-}
-
-.profile-field {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
-.profile-field .input,
-.profile-field .select {
-  height: 32px;
-}
-
-.profile-field.span-2 {
-  grid-column: span 2;
-}
-
-.profile-field.checkbox {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--text-2);
-}
-
-.profile-note {
-  font-style: normal;
-  font-size: 11px;
-  color: var(--text-3);
-  line-height: 1.4;
-}
-
-.profile-actions {
-  margin-top: 10px;
-}
-
-.profile-actions-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+.copy-float {
+  position: absolute;
+  top: 8px;
+  right: 8px;
 }
 
 .command-box {
@@ -1356,6 +879,7 @@ onUnmounted(() => {
 
 .command-box pre {
   margin: 0;
+  padding-right: 64px;
   color: #d6e8ff;
   font-size: 12.5px;
   line-height: 1.7;

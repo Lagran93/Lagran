@@ -18,7 +18,7 @@
 //! # Why misses are cached
 //!
 //! The agent routes (`/nodes/heartbeat`, `/access-logs/report`,
-//! `/metrics/report`, `/edge/config`, …) are reachable without a session, so
+//! `/metrics/report`, …) are reachable without a session, so
 //! anyone can send `X-Lagran-Agent-Token: <random>`. A miss used to fall straight
 //! through to PostgreSQL, which meant N requests with N unique random tokens cost
 //! N queries against a 20-connection pool: a trivial way to queue every

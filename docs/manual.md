@@ -3648,7 +3648,7 @@ openssl s_client -connect cdn.example.com:443 -servername cdn.example.com \
 GET /api/v1/nodes/public-summary
 ```
 
-该响应不包含 `agent_url`、`auth_token`、`edge_profile`、`ip`、`public_ip`，避免普通用户看到基础设施凭证。
+该响应不包含 `agent_url`、`auth_token`、`ip`、`public_ip`，避免普通用户看到基础设施凭证。
 
 ### 9.14 数据库/迁移
 

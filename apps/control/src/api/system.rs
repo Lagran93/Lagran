@@ -24,7 +24,7 @@ fn bad_request(message: impl Into<String>) -> (StatusCode, Json<Value>) {
     (StatusCode::BAD_REQUEST, Json(json!({"error": message.into()})))
 }
 
-fn update_repo() -> String {
+pub(crate) fn update_repo() -> String {
     std::env::var("LAGRAN_UPDATE_REPO")
         .ok()
         .filter(|v| !v.trim().is_empty())
