@@ -648,6 +648,82 @@ local_redis_password() {
     ' "$conf"
 }
 
+# 探测本机对外可用的 IPv4 地址。
+#
+# 依次尝试四种方式，任一成功即返回：
+#   1) hostname -I        —— 最直接，但精简容器常没有 hostname
+#   2) ip route get       —— 走默认路由的源地址，最贴近“对外可达”的语义
+#   3) ip addr show       —— 逐个网卡找第一个非 loopback
+#   4) getent ahostsv4     —— 用本机名解析（没有 ip 命令时的兜底）
+#
+# 全部失败时返回 1，由调用方决定如何降级展示。
+detect_local_ipv4() {
+    local ip="" awk_bin_real
+    awk_bin_real=$(awk_bin 2>/dev/null) || awk_bin_real=awk
+
+    if have hostname; then
+        # shellcheck disable=SC2086
+        ip=$(hostname -I 2>/dev/null | $awk_bin_real '{print $1}' || true)
+    fi
+    if [[ -z "$ip" ]] && have ip; then
+        # shellcheck disable=SC2086
+        ip=$(ip route get 1.0.0.1 2>/dev/null | $awk_bin_real '{print $7; exit}' || true)
+    fi
+    if [[ -z "$ip" ]] && have ip; then
+        # shellcheck disable=SC2086
+        ip=$(ip -o -4 addr show 2>/dev/null \
+             | $awk_bin_real '$2 != "lo" && $4 !~ /^127\./ {sub(/\/.*/, "", $4); print $4; exit}' || true)
+    fi
+    if [[ -z "$ip" ]]; then
+        # shellcheck disable=SC2086
+        ip=$(getent ahostsv4 "$(uname -n)" 2>/dev/null | $awk_bin_real '$1 !~ /^127\./ {print $1; exit}' || true)
+    fi
+    [[ -n "$ip" ]] || return 1
+    printf '%s' "$ip"
+}
+
+# 由监听地址与端口推出给用户看的 Control URL。
+#
+# 首次安装和重装都要用同一套逻辑，否则重装时会出现 http://<server-ip>:8080
+# 这种占位符（早期版本就是这样：重装分支根本没做 IP 探测）。
+#
+#   $1 bind   监听地址，如 0.0.0.0:8080 / 127.0.0.1:8080 / [::]:8080
+#   $2 public 显式指定的公网 URL（可为空）
+control_url_for_bind() {
+    local bind=$1 public=${2:-} host port ip
+    if [[ -n "$public" ]]; then
+        printf '%s' "${public%/}"
+        return 0
+    fi
+    # 端口取最后一个冒号之后（兼容 [::]:8080 这种 IPv6 写法）
+    port=${bind##*:}
+    host=${bind%:*}
+    host=${host#[}; host=${host%]}
+
+    case "$host" in
+        127.0.0.1|localhost|::1)
+            printf 'http://127.0.0.1:%s' "$port"
+            return 0
+            ;;
+        0.0.0.0|::|"")
+            # 监听所有地址：对外地址用本机 IP
+            ;;
+        *)
+            # 绑定到具体网卡地址，直接用
+            printf 'http://%s:%s' "$host" "$port"
+            return 0
+            ;;
+    esac
+
+    ip=$(detect_local_ipv4 2>/dev/null || true)
+    if [[ -n "$ip" ]]; then
+        printf 'http://%s:%s' "$ip" "$port"
+    else
+        # 实在探测不到才用占位符，并明确提示
+        printf 'http://<server-ip>:%s' "$port"
+    fi
+}
+
 find_free_redis_port() {
     local port=${1:-6379}
     while port_listener "$port"; do
@@ -1669,18 +1745,11 @@ if [[ -f "$MARKER" && -f "$CONF_FILE" ]]; then
     service_start_control || true
     service_restart_control || true
 
-    # 从已有配置里读出当前监听地址，用于展示。
+    # 从已有配置里读出当前监听地址，再用与首次安装相同的逻辑推出对外 URL。
+    # 之前这里直接写死 http://<server-ip>:PORT，重装时永远看不到真实 IP。
     local_bind=$(sed -n 's/^CONTROL_BIND="\(.*\)"$/\1/p' "$CONF_FILE" 2>/dev/null | tail -n 1)
-    local_bind=${local_bind:-<from $CONF_FILE>}
-    local_bind_host=${local_bind%:*}
-    local_bind_port=${local_bind##*:}
-    if [[ -n "${CONTROL_PUBLIC_URL:-}" ]]; then
-        reinstall_url=${CONTROL_PUBLIC_URL%/}
-    elif [[ "$local_bind_host" == "127.0.0.1" || "$local_bind_host" == "localhost" || "$local_bind_host" == "::1" ]]; then
-        reinstall_url="http://127.0.0.1:${local_bind_port}"
-    else
-        reinstall_url="http://<server-ip>:${local_bind_port}"
-    fi
+    local_bind=${local_bind:-0.0.0.0:8080}
+    reinstall_url=$(control_url_for_bind "$local_bind" "${CONTROL_PUBLIC_URL:-}")
 
     reinstall_db_url="" reinstall_db_host="" reinstall_db_port="" reinstall_db_name=""
     reinstall_db_url=$(sed -n 's/^DATABASE_URL="\(.*\)"$/\1/p' "$CONF_FILE" 2>/dev/null | tail -n 1)
@@ -1831,29 +1900,7 @@ if (( ! admin_created )); then
 fi
 install -o root -g root -m 0600 /dev/null "$MARKER"
 
-local_ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
-# 2. 如果为空，安全地启动第二种方法（用 if 语句包裹，100% 免疫 set -e）
-if [ -z "$local_ip" ]; then
-    local_ip=$(ip route get 1.0.0.1 2>/dev/null | awk '{print $7}' || true)
-fi
-# 3. 如果还为空，启动第三种方法
-if [ -z "$local_ip" ]; then
-    local_ip=$(ip addr show 2>/dev/null | grep 'inet ' | grep -v '127.0.0.1' | awk '{print $2}' | cut -d/ -f1 | head -n1 || true)
-fi
-# 4. 最后尝试一次，用本机名解析（部分容器没有 ip/hostname -I）
-if [ -z "$local_ip" ]; then
-    local_ip=$(getent ahostsv4 "$(uname -n)" 2>/dev/null | awk '{print $1; exit}' || true)
-fi
-bind_host=${FINAL_BIND%:*}
-if [[ -n "${CONTROL_PUBLIC_URL:-}" ]]; then
-    control_url=${CONTROL_PUBLIC_URL%/}
-elif [[ "$bind_host" == "127.0.0.1" || "$bind_host" == "localhost" || "$bind_host" == "::1" ]]; then
-    control_url="http://127.0.0.1:${PORT}"
-elif [[ -n "$local_ip" ]]; then
-    control_url="http://${local_ip}:${PORT}"
-else
-    control_url="http://<server-ip>:${PORT}"
-fi
+control_url=$(control_url_for_bind "$FINAL_BIND" "${CONTROL_PUBLIC_URL:-}")
 
 printf '\nLagran Control installation complete\n'
 printf '  Control URL : %s\n' "$control_url"
