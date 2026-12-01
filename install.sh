@@ -89,7 +89,7 @@ Environment:
   LARGE_CACHE_MIN_FREE_BYTES=   edge: filesystem free-space floor (default 1 GiB)
   PUBLIC_IP=...                  edge: public IP for GeoDNS
   NODE_REGION=...                edge: region label
-  DNS_ZONE=...                   dns: default edge.lagran.net
+  DNS_ZONE=...                   dns: default edge.lagranedge.com
   DNS_NS_NAME=...                dns: NS names
   DNS_NS_IP=...                  dns: glue IPs
   DNS_LISTEN=...                 dns: default 0.0.0.0:53
@@ -700,8 +700,8 @@ write_dns_env() {
   umask 077
   cat > "$env_file" <<EOF
 DNS_LISTEN=${DNS_LISTEN:-0.0.0.0:53}
-DNS_ZONE=${DNS_ZONE:-edge.lagran.net}
-DNS_NS_NAME=${DNS_NS_NAME:-ns1.edge.lagran.net}
+DNS_ZONE=${DNS_ZONE:-edge.lagranedge.com}
+DNS_NS_NAME=${DNS_NS_NAME:-ns1.edge.lagranedge.com}
 DNS_NS_IP=${DNS_NS_IP:-127.0.0.1}
 DNS_TTL=${DNS_TTL:-30}
 DNS_TCP=${DNS_TCP:-true}

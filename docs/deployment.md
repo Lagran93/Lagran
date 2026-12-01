@@ -61,9 +61,9 @@
 | 用途 | 域名 | 指向 |
 |---|---|---|
 | 控制台 | `console.example.com` | 控制台服务器公网 IP |
-| DNS Zone | `edge.lagran.net` | 权威 DNS |
-| DNS NS | `ns1.edge.lagran.net`、`ns2.edge.lagran.net` | 两台 DNS 的 glue A |
-| 客户 CDN | `cdn.example.com` | CNAME 到 `edge.lagran.net` |
+| DNS Zone | `edge.lagranedge.com` | 权威 DNS |
+| DNS NS | `ns1.edge.lagranedge.com`、`ns2.edge.lagranedge.com` | 两台 DNS 的 glue A |
+| 客户 CDN | `cdn.example.com` | CNAME 到 `edge.lagranedge.com` |
 
 IP 示例：
 
@@ -1886,13 +1886,13 @@ isp      = 电信
 
 ```bash
 DNS_LISTEN=0.0.0.0:53
-DNS_ZONE=edge.lagran.net
+DNS_ZONE=edge.lagranedge.com
 
-DNS_NS_NAME=ns1.edge.lagran.net,ns2.edge.lagran.net
+DNS_NS_NAME=ns1.edge.lagranedge.com,ns2.edge.lagranedge.com
 DNS_NS_IP=203.0.113.53,203.0.113.54
 
-DNS_SOA_MNAME=ns1.edge.lagran.net
-DNS_SOA_RNAME=hostmaster.edge.lagran.net
+DNS_SOA_MNAME=ns1.edge.lagranedge.com
+DNS_SOA_RNAME=hostmaster.edge.lagranedge.com
 
 DNS_TTL=30
 DNS_CACHE_SECS=30
@@ -1911,7 +1911,7 @@ RUST_LOG=lagran_dns=info
 | 参数 | 必填 | 默认 | 详细说明 |
 |---|---|---|---|
 | `DNS_LISTEN` | 是 | `0.0.0.0:53` | UDP 与 TCP 监听地址。53 需要 root 或 `CAP_NET_BIND_SERVICE`。测试可用 `127.0.0.1:15353`。 |
-| `DNS_ZONE` | 是 | `edge.lagran.net` | 权威 Zone，客户 CNAME 到这里。小写、不带末尾点。 |
+| `DNS_ZONE` | 是 | `edge.lagranedge.com` | 权威 Zone，客户 CNAME 到这里。小写、不带末尾点。 |
 | `DNS_NS_NAME` | 是 | `ns1.$zone` | NS 名称列表，逗号分隔。必须与父 Zone 的 NS 记录一致。 |
 | `DNS_NS_IP` | 是 | `127.0.0.1` | 与 `DNS_NS_NAME` **按顺序一一对应**的 glue IP，逗号分隔。两台 DNS 必须配同一个列表，不能各自填自己。 |
 | `DNS_SOA_MNAME` | 否 | 第一个 NS | SOA 主 NS 名。 |
@@ -1981,10 +1981,10 @@ sudo systemctl status lagran-dns --no-pager
 两台 DNS 都使用上面的 `DNS_NS_NAME` / `DNS_NS_IP` 列表。父 Zone 配置：
 
 ```dns
-edge.lagran.net.      NS  ns1.edge.lagran.net.
-edge.lagran.net.      NS  ns2.edge.lagran.net.
-ns1.edge.lagran.net.  A   203.0.113.53
-ns2.edge.lagran.net.  A   203.0.113.54
+edge.lagranedge.com.      NS  ns1.edge.lagranedge.com.
+edge.lagranedge.com.      NS  ns2.edge.lagranedge.com.
+ns1.edge.lagranedge.com.  A   203.0.113.53
+ns2.edge.lagranedge.com.  A   203.0.113.54
 ```
 
 注意：
@@ -1997,10 +1997,10 @@ ns2.edge.lagran.net.  A   203.0.113.54
 ### 6.5 DNS 测试
 
 ```bash
-dig @203.0.113.53 edge.lagran.net SOA
-dig @203.0.113.53 edge.lagran.net NS
-dig @203.0.113.53 cdn.edge.lagran.net A +subnet=203.0.113.0/24
-dig @203.0.113.53 cdn.edge.lagran.net A +tcp
+dig @203.0.113.53 edge.lagranedge.com SOA
+dig @203.0.113.53 edge.lagranedge.com NS
+dig @203.0.113.53 cdn.edge.lagranedge.com A +subnet=203.0.113.0/24
+dig @203.0.113.53 cdn.edge.lagranedge.com A +tcp
 ```
 
 两台分别执行，期望一致：
@@ -2100,10 +2100,10 @@ curl -I https://cdn.example.com/
 ### DNS
 
 ```bash
-dig @DNS1_IP cdn.edge.lagran.net A
-dig @DNS1_IP cdn.edge.lagran.net A +subnet=203.0.113.0/24
-dig @DNS1_IP cdn.edge.lagran.net A +tcp
-dig @DNS2_IP cdn.edge.lagran.net A
+dig @DNS1_IP cdn.edge.lagranedge.com A
+dig @DNS1_IP cdn.edge.lagranedge.com A +subnet=203.0.113.0/24
+dig @DNS1_IP cdn.edge.lagranedge.com A +tcp
+dig @DNS2_IP cdn.edge.lagranedge.com A
 ```
 
 ### 调度

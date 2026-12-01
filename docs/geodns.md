@@ -17,8 +17,8 @@
 | 组件 | 作用 |
 |---|---|
 | 客户域名 | 例如 `cdn.example.com`、`test.akgo.net` |
-| 客户 DNS / Cloudflare | 保存 `cdn.example.com CNAME edge.lagran.net` |
-| 权威 DNS `lagran-dns` | 对 `edge.lagran.net` 提供 A/NS/SOA，执行 Geo 调度 |
+| 客户 DNS / Cloudflare | 保存 `cdn.example.com CNAME edge.lagranedge.com` |
+| 权威 DNS `lagran-dns` | 对 `edge.lagranedge.com` 提供 A/NS/SOA，执行 Geo 调度 |
 | 控制面 `lagran-control` | 提供 `/api/v1/schedule`，读取节点与 GeoIP 并打分 |
 | PostgreSQL | 保存节点、域名、规则、证书等 |
 | 地理位置库 | ip2region XDB（国家/省/市/ISP/ISO 代码）；兼容 DAT / JSON |
@@ -36,7 +36,7 @@
 ### 2.1 客户域名 CNAME 到 Zone
 
 ```dns
-cdn.example.com.  CNAME  edge.lagran.net.
+cdn.example.com.  CNAME  edge.lagranedge.com.
 ```
 
 `test.akgo.net` 同理：
@@ -101,34 +101,34 @@ https://cdn.example.com/file.js
 客户域名配置：
 
 ```dns
-cdn.example.com. CNAME edge.lagran.net.
+cdn.example.com. CNAME edge.lagranedge.com.
 ```
 
 递归 DNS 得到：
 
 ```text
-cdn.example.com → edge.lagran.net
+cdn.example.com → edge.lagranedge.com
 ```
 
 然后继续查询：
 
 ```text
-edge.lagran.net A
+edge.lagranedge.com A
 ```
 
 ### 步骤 3：递归 DNS 查询权威 NS
 
-父 Zone 已将 `edge.lagran.net` 委派给：
+父 Zone 已将 `edge.lagranedge.com` 委派给：
 
 ```text
-ns1.edge.lagran.net
-ns2.edge.lagran.net
+ns1.edge.lagranedge.com
+ns2.edge.lagranedge.com
 ```
 
 递归 DNS 从两台 NS 中选择一台查询，可能携带 **EDNS Client Subnet（ECS）**：
 
 ```text
-edge.lagran.net A
+edge.lagranedge.com A
 + ECS 1.2.3.0/24
 ```
 
@@ -143,13 +143,13 @@ ECS 表示 LocalDNS 告诉权威 DNS：
 `lagran-dns` 收到查询后：
 
 1. 检查 qclass 是否为 IN
-2. 检查 qname 是否属于 `edge.lagran.net`
+2. 检查 qname 是否属于 `edge.lagranedge.com`
 3. 检查 qtype
 4. `ANY` 直接 REFUSED
 5. 查询 NS 主机名本身时返回 glue A
 6. 其他不支持的类型返回 NODATA + SOA
 
-对于 `edge.lagran.net A`，进入调度逻辑。
+对于 `edge.lagranedge.com A`，进入调度逻辑。
 
 ### 步骤 5：构造缓存 Key
 
@@ -162,13 +162,13 @@ subnet = 1.2.3.0/24
 缓存 key：
 
 ```text
-edge.lagran.net|A|1.2.3.0/24
+edge.lagranedge.com|A|1.2.3.0/24
 ```
 
 没有 ECS 时：
 
 ```text
-edge.lagran.net|A|LocalDNS出口IP
+edge.lagranedge.com|A|LocalDNS出口IP
 ```
 
 然后查本地缓存。缓存命中且未超过 `DNS_CACHE_SECS` 时，直接返回缓存 IP，不调用控制面。
@@ -180,14 +180,14 @@ edge.lagran.net|A|LocalDNS出口IP
 DNS 向控制面发起：
 
 ```http
-GET /api/v1/schedule?domain=edge.lagran.net&subnet=1.2.3.0/24
+GET /api/v1/schedule?domain=edge.lagranedge.com&subnet=1.2.3.0/24
 x-lagran-agent-token: <全局 AGENT_TOKEN>
 ```
 
 只有客户端 IP 时：
 
 ```http
-GET /api/v1/schedule?domain=edge.lagran.net&ip=1.2.3.4
+GET /api/v1/schedule?domain=edge.lagranedge.com&ip=1.2.3.4
 ```
 
 控制面 `AgentAuth` 校验 token：
@@ -377,7 +377,7 @@ backup  = hk-01
 
 ```json
 {
-  "domain": "edge.lagran.net",
+  "domain": "edge.lagranedge.com",
   "ttl": 30,
   "client": {
     "country": "CN",
@@ -424,7 +424,7 @@ ttl
 DNS 返回：
 
 ```dns
-edge.lagran.net. 30 IN A 203.0.113.21
+edge.lagranedge.com. 30 IN A 203.0.113.21
 ```
 
 最终 TTL：
@@ -477,7 +477,7 @@ TTL 越长，节点切换越慢，但 DNS 压力和失败率越低。
 用户拿到：
 
 ```text
-cdn.example.com → edge.lagran.net → 203.0.113.21
+cdn.example.com → edge.lagranedge.com → 203.0.113.21
 ```
 
 浏览器连接：
@@ -652,6 +652,6 @@ domain 参数只用于日志和返回，不参与节点过滤
 
 ## 11. 总结
 
-> 用户查询客户域名 → CNAME 到 `edge.lagran.net` → 递归 DNS 带着 ECS 查询 `lagran-dns` → DNS 把 ECS/客户端 IP 发给控制面 → 控制面用 GeoIP 匹配省市运营商，结合节点权重、CPU、内存打分 → 返回最优边缘 `public_ip` → DNS 返回 A 记录 → 用户直接连接该边缘节点。
+> 用户查询客户域名 → CNAME 到 `edge.lagranedge.com` → 递归 DNS 带着 ECS 查询 `lagran-dns` → DNS 把 ECS/客户端 IP 发给控制面 → 控制面用 GeoIP 匹配省市运营商，结合节点权重、CPU、内存打分 → 返回最优边缘 `public_ip` → DNS 返回 A 记录 → 用户直接连接该边缘节点。
 
 GeoDNS 只做 **“选 IP”**，真正的缓存、回源、HTTPS、WAF 都在边缘节点完成。

@@ -610,9 +610,9 @@ mod tests {
     #[test]
     fn parses_question_and_ecs() {
         let ip: IpAddr = "203.0.113.9".parse().unwrap();
-        let buf = build_query("cdn.edge.lagran.net", TYPE_A, Some((ip, 24)));
+        let buf = build_query("cdn.edge.lagranedge.com", TYPE_A, Some((ip, 24)));
         let q = parse_query(&buf).unwrap();
-        assert_eq!(q.qname, "cdn.edge.lagran.net");
+        assert_eq!(q.qname, "cdn.edge.lagranedge.com");
         assert_eq!(q.qtype, TYPE_A);
         let ecs = q.ecs.unwrap();
         assert_eq!(ecs.source_prefix, 24);
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn encodes_a_and_roundtrips() {
-        let buf = build_query("cdn.edge.lagran.net", TYPE_A, None);
+        let buf = build_query("cdn.edge.lagranedge.com", TYPE_A, None);
         let q = parse_query(&buf).unwrap();
         let resp = encode_response(
             &q,
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn truncates_oversize_udp() {
-        let buf = build_query("cdn.edge.lagran.net", TYPE_A, None);
+        let buf = build_query("cdn.edge.lagranedge.com", TYPE_A, None);
         let q = parse_query(&buf).unwrap();
         let big: Vec<Record> = (0..80)
             .map(|i| a_record(&q.qname, Ipv4Addr::new(10, 0, 0, i), 30))
@@ -669,7 +669,7 @@ mod tests {
             ("203.0.113.9".parse::<IpAddr>().unwrap(), "v4"),
             ("2001:db8::1".parse::<IpAddr>().unwrap(), "v6"),
         ] {
-            let buf = build_query("cdn.edge.lagran.net", TYPE_A, Some((ip, 0)));
+            let buf = build_query("cdn.edge.lagranedge.com", TYPE_A, Some((ip, 0)));
             let q = parse_query(&buf).expect("parse");
             assert!(
                 q.ecs.is_none(),
@@ -688,7 +688,7 @@ mod tests {
             ("2001:db8::1", 128u8, "2001:db8::1"),
         ] {
             let ip: IpAddr = ip.parse().unwrap();
-            let buf = build_query("cdn.edge.lagran.net", TYPE_A, Some((ip, prefix)));
+            let buf = build_query("cdn.edge.lagranedge.com", TYPE_A, Some((ip, prefix)));
             let q = parse_query(&buf).expect("parse");
             let ecs = q.ecs.expect("ecs present");
             assert_eq!(ecs.source_prefix, prefix, "prefix for {ip}/{prefix}");

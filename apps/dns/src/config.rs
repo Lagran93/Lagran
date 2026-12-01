@@ -54,7 +54,7 @@ fn split_list(input: &str) -> Vec<String> {
 impl DnsConfig {
     pub fn from_env() -> Self {
         let zone = std::env::var("DNS_ZONE")
-            .unwrap_or_else(|_| "edge.lagran.net".into())
+            .unwrap_or_else(|_| "edge.lagranedge.com".into())
             .trim()
             .trim_end_matches('.')
             .to_ascii_lowercase();

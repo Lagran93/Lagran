@@ -3672,8 +3672,8 @@ journalctl -u lagran-control -n 100 --no-pager
 
 ```bash
 dig @127.0.0.1 -p 53 cdn.example.com A
-dig @127.0.0.1 -p 53 edge.lagran.net NS
-dig @127.0.0.1 -p 53 edge.lagran.net SOA
+dig @127.0.0.1 -p 53 edge.lagranedge.com NS
+dig @127.0.0.1 -p 53 edge.lagranedge.com SOA
 ```
 
 检查：

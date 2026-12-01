@@ -6,16 +6,16 @@
 
 ```bash
 DNS_LISTEN=0.0.0.0:53 \
-DNS_ZONE=edge.lagran.net \
-DNS_NS_NAME=ns1.edge.lagran.net,ns2.edge.lagran.net \
+DNS_ZONE=edge.lagranedge.com \
+DNS_NS_NAME=ns1.edge.lagranedge.com,ns2.edge.lagranedge.com \
 DNS_NS_IP=203.0.113.53,203.0.113.54 \
 CONTROL_URL=http://127.0.0.1:8080 \
 AGENT_TOKEN=<token> \
 ./target/debug/lagran-dns
 ```
 
-注册商配置 `edge.lagran.net` 的 NS 为 `ns1.edge.lagran.net`，并添加 glue A；客户域名
-CNAME 到 `edge.lagran.net`。DNS 解析 ECS 后调用控制面 `/api/v1/schedule`，缓存结果并返回 A。
+注册商配置 `edge.lagranedge.com` 的 NS 为 `ns1.edge.lagranedge.com`，并添加 glue A；客户域名
+CNAME 到 `edge.lagranedge.com`。DNS 解析 ECS 后调用控制面 `/api/v1/schedule`，缓存结果并返回 A。
 完整参数与部署注意事项见 `docs/development.md` 的「自研权威 DNS」。
 
 ## 方案 B：PowerDNS pipe backend

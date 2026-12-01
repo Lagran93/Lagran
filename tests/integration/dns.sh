@@ -103,8 +103,8 @@ echo "== authoritative DNS =="
 CONTROL_URL="http://127.0.0.1:$CONTROL_PORT" \
 AGENT_TOKEN=test-global-token \
 DNS_LISTEN="127.0.0.1:$DNS_PORT" \
-DNS_ZONE="edge.lagran.net" \
-DNS_NS_NAME="ns1.edge.lagran.net,ns2.edge.lagran.net" \
+DNS_ZONE="edge.lagranedge.com" \
+DNS_NS_NAME="ns1.edge.lagranedge.com,ns2.edge.lagranedge.com" \
 DNS_NS_IP="127.0.0.1,127.0.0.2" \
 DNS_TTL=30 \
 DNS_CACHE_SECS=2 \
@@ -116,44 +116,44 @@ q() { "$NODE_BIN" tools/dns/query.mjs 127.0.0.1 "$DNS_PORT" "$@"; }
 
 READY=0
 for _ in $(seq 1 40); do
-  OUT=$(q "cdn.edge.lagran.net" A 203.0.113.9/24 2>/dev/null || true)
+  OUT=$(q "cdn.edge.lagranedge.com" A 203.0.113.9/24 2>/dev/null || true)
   if [[ "$(printf '%s' "$OUT" | jq -r '.rcode // 9')" == "0" ]]; then READY=1; break; fi
   sleep 0.25
 done
 check "dns answers" "$READY" "1"
 
-OUT=$(q "cdn.edge.lagran.net" A 203.0.113.9/24)
+OUT=$(q "cdn.edge.lagranedge.com" A 203.0.113.9/24)
 check "Guangdong ECS → gd node" "$(printf '%s' "$OUT" | jq -r '.answers[0].ip')" "203.0.113.10"
 check "TTL is 30" "$(printf '%s' "$OUT" | jq -r '.answers[0].ttl')" "30"
 
-OUT=$(q "cdn.edge.lagran.net" A 198.51.100.7/24)
+OUT=$(q "cdn.edge.lagranedge.com" A 198.51.100.7/24)
 check "Beijing ECS → bj node" "$(printf '%s' "$OUT" | jq -r '.answers[0].ip')" "203.0.113.12"
 
-OUT=$(q "edge.lagran.net" SOA)
+OUT=$(q "edge.lagranedge.com" SOA)
 check "SOA answered" "$(printf '%s' "$OUT" | jq -r '.soa')" "true"
-OUT=$(q "edge.lagran.net" NS)
+OUT=$(q "edge.lagranedge.com" NS)
 check "both NS answered" "$(printf '%s' "$OUT" | jq -r '.answers | length')" "2"
-OUT=$(q "ns2.edge.lagran.net" A)
+OUT=$(q "ns2.edge.lagranedge.com" A)
 check "ns2 glue A" "$(printf '%s' "$OUT" | jq -r '.answers[0].ip')" "127.0.0.2"
-OUT=$(q "ns1.edge.lagran.net" A)
+OUT=$(q "ns1.edge.lagranedge.com" A)
 check "ns1 glue A" "$(printf '%s' "$OUT" | jq -r '.answers[0].ip')" "127.0.0.1"
 
 OUT=$(q "example.com" A)
 check "out-of-zone refused" "$(printf '%s' "$OUT" | jq -r '.rcode')" "5"
-OUT=$(q "cdn.edge.lagran.net" ANY)
+OUT=$(q "cdn.edge.lagranedge.com" ANY)
 check "ANY refused" "$(printf '%s' "$OUT" | jq -r '.rcode')" "5"
 
-OUT=$(q "cdn.edge.lagran.net" AAAA)
+OUT=$(q "cdn.edge.lagranedge.com" AAAA)
 check "AAAA NODATA rcode" "$(printf '%s' "$OUT" | jq -r '.rcode')" "0"
 check "AAAA has no answer" "$(printf '%s' "$OUT" | jq -r '.answers | length')" "0"
 check "AAAA carries SOA" "$(printf '%s' "$OUT" | jq -r '.soa')" "true"
 
-OUT=$(q "cdn.edge.lagran.net" A 203.0.113.9/24 --tcp)
+OUT=$(q "cdn.edge.lagranedge.com" A 203.0.113.9/24 --tcp)
 check "TCP query works" "$(printf '%s' "$OUT" | jq -r '.answers[0].ip')" "203.0.113.10"
 
 echo "== console DNS test endpoint =="
 DTS=$(api -X POST "http://127.0.0.1:$CONTROL_PORT/api/v1/dns/test" \
-  -d '{"name":"cdn.edge.lagran.net","ip":"203.0.113.9/24"}')
+  -d '{"name":"cdn.edge.lagranedge.com","ip":"203.0.113.9/24"}')
 check "dns test endpoint" "$(printf '%s' "$DTS" | jq -r '.answers[0].ip')" "203.0.113.10"
 check "dns test rcode" "$(printf '%s' "$DTS" | jq -r '.rcode')" "0"
 
@@ -165,7 +165,7 @@ NODE_IDS=()
 
 [[ -n "$CONTROL_PID" ]] && kill "$CONTROL_PID" 2>/dev/null
 sleep 3
-OUT=$(q "cdn.edge.lagran.net" A 203.0.113.9/24)
+OUT=$(q "cdn.edge.lagranedge.com" A 203.0.113.9/24)
 check "stale cache answers after control stops" "$(printf '%s' "$OUT" | jq -r '.answers[0].ip // empty')" "203.0.113.10"
 
 echo
