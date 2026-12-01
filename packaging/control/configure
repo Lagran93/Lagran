@@ -672,7 +672,15 @@ redis_log_file() {
     printf '%s' "$line"
 }
 
+# 直接启动 redis/valkey（没有 systemd / OpenRC 时使用）。
+#
+# 端口必须由调用方传入，不能读全局 REDIS_PORT：端口迁移期间 REDIS_PORT 还是
+# 旧值，而配置已经改成新端口了。之前这里用全局值，导致迁移到 6380 后仍在
+# 检查/使用 6379 —— 看到 6379 被占就拒绝启动，报
+#   warning: Redis port 6379 is held by a non-local process; refusing ...
+# 迁移于是永远失败（WSL 无 systemd 的 Oracle Linux 上必现）。
 start_redis_without_systemd() {
+    local port=${1:-$REDIS_PORT}
     local config conf_port server
     config=$(local_redis_config_file 2>/dev/null || true)
     server=$(redis_server_bin) || {
@@ -680,20 +688,20 @@ start_redis_without_systemd() {
             "$(pkg_install_hint_for redis)" >&2
         return 1
     }
-    if port_listener "$REDIS_PORT" && ! port_served_by_local_redis "$REDIS_PORT"; then
+    if port_listener "$port" && ! port_served_by_local_redis "$port"; then
         printf 'warning: Redis port %s is held by a non-local process; refusing to start a conflicting local Redis\n' \
-            "$REDIS_PORT" >&2
+            "$port" >&2
         return 1
     fi
     if [[ -n "$config" && -f "$config" ]]; then
         conf_port=$(local_redis_config_port 2>/dev/null || true)
-        if [[ -n "$conf_port" && "$conf_port" != "$REDIS_PORT" ]]; then
-            "$server" "$config" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+        if [[ -n "$conf_port" && "$conf_port" != "$port" ]]; then
+            "$server" "$config" --port "$port" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
         else
             "$server" "$config" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
         fi
     else
-        "$server" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+        "$server" --port "$port" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
     fi
 }
 
@@ -713,8 +721,11 @@ stop_redis_service() {
 }
 
 start_redis_service() {
-    local unit=$1
+    local unit=$1 port=${2:-$REDIS_PORT}
     if systemd_running; then
+        # unit 反复失败过时会被 systemd 限流，start 会直接返回
+        # “Start request repeated too quickly”，与配置是否正确无关。
+        "$SYSTEMCTL" reset-failed "$unit" >/dev/null 2>&1 || true
         "$SYSTEMCTL" start "$unit" >/dev/null 2>&1
         return $?
     fi
@@ -722,7 +733,7 @@ start_redis_service() {
         rc-service "${unit%.service}" start >/dev/null 2>&1
         return $?
     fi
-    start_redis_without_systemd
+    start_redis_without_systemd "$port"
 }
 
 # 回滚到迁移前的端口。
@@ -882,7 +893,7 @@ migrate_local_redis_port() {
         fi
     else
         # 无 systemd：优先用 OpenRC 等本地服务管理器，否则直接拉起进程。
-        if ! start_redis_service "$unit"; then
+        if ! start_redis_service "$unit" "$to_port"; then
             printf 'Failed to start Redis/Valkey directly after changing it to port %s\n' "$to_port" >&2
             rollback_redis_config "$conf" "$unit" "$from_port" "$have_systemd" || true
             return 1
@@ -1533,10 +1544,38 @@ start_control_direct() {
         return 0
     fi
     # 环境变量来自 control.env，和 systemd 的 EnvironmentFile 等价。
-    # 用后台子 shell 起进程；PID 在下面单独解析，不能用 $!（见 control_real_pid）。
-    ( set -a; . "$CONF_FILE"; set +a
-      exec run_as lagran-control /usr/bin/lagran-control serve \
-          >>"$logdir/lagran-control.log" 2>&1 ) &
+    #
+    # 两个必须注意的点：
+    #
+    # 1) 不能用 `exec run_as ...`。run_as 是 shell 函数，exec 只能替换成外部
+    #    可执行文件，对函数会报 “exec: run_as: not found”，服务永远起不来
+    #    （WSL 无 systemd 的 Oracle Linux 上必现）。
+    #
+    # 2) 必须让进程脱离当前会话。start_control_direct 由包的 %post 调用，
+    #    而 rpm/dpkg 结束时会向整个会话发 SIGHUP。普通后台子 shell 会被一起
+    #    带走，日志里留下一个 “Hangup” 就没了 —— 表现为“装完能连上，退出
+    #    安装后服务消失”。用 setsid 开新会话，有 nohup 时再兜一层。
+    # setsid/nohup 只能执行外部程序，不能执行 shell 函数（run_as）。所以这里
+    # 先把 run_as 解析成真正的命令数组，再交给 setsid 执行。
+    local -a run_cmd
+    if have runuser; then
+        run_cmd=(runuser -u lagran-control -- /usr/bin/lagran-control serve)
+    elif have su; then
+        run_cmd=(su -s /bin/sh -c "/usr/bin/lagran-control serve" lagran-control)
+    else
+        run_cmd=(/usr/bin/lagran-control serve)
+    fi
+
+    if have setsid; then
+        ( set -a; . "$CONF_FILE"; set +a
+          exec setsid "${run_cmd[@]}" </dev/null >>"$logdir/lagran-control.log" 2>&1 ) &
+    elif have nohup; then
+        ( set -a; . "$CONF_FILE"; set +a
+          exec nohup "${run_cmd[@]}" </dev/null >>"$logdir/lagran-control.log" 2>&1 ) &
+    else
+        ( set -a; . "$CONF_FILE"; set +a
+          exec "${run_cmd[@]}" </dev/null >>"$logdir/lagran-control.log" 2>&1 ) &
+    fi
     local wrapper=$!
     # 等服务真正起来后再记录真实 PID。
     local real_pid=""
