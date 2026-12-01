@@ -412,52 +412,65 @@ local_redis_service() {
     return 1
 }
 
-# 确保 Redis/Valkey 配置里引用的数据目录存在。
+# 确保配置里引用的目录都存在（dir / logfile 的父目录）。
 #
-# Debian 的 redis-server 包的 postinst 里才有 mkdir /var/lib/redis，而包安装
-# 过程中 invoke-rc.d 会被 policy-rc.d 拒绝执行，服务不会启动一次。于是首次
-# 安装（redis 与 lagran-control 在同一个 apt 事务里）时 /var/lib/redis 并不
-# 存在，redis-server 读取 /etc/redis/redis.conf 的 `dir /var/lib/redis` 时
-# 直接报
+# Debian 的 redis-server 包在 postinst 里创建 /var/lib/redis、/var/log/redis，
+# 但包在同一个 apt 事务里被安装时 invoke-rc.d 会被 policy-rc.d 拒绝，服务
+# 从未启动过一次。于是首次安装时这些目录都不存在，redis-server 读配置直接
+# 报错退出：
 #     FATAL CONFIG FILE ERROR
-#     >>> 'dir /var/lib/redis'
-#     No such file or directory
-# 然后退出 1。configure 只看到“start 失败”，回滚并报迁移失败；等用户第二次
-# 运行 apt install 时，systemd 早已把服务跑起来过，目录也就有了，于是成功。
+#     >>> 'dir /var/lib/redis'  /  Can't open the log file
+# configure 只看到“start 失败”，于是回滚并报迁移失败；等用户第二次 apt
+# install 时目录已经有了，就能成功。这就是“首次失败、第二次成功”的原因。
 #
-# 这里按配置文件里的 dir 指令预建目录，避免这个首装专属的假失败。
-ensure_redis_data_dir() {
-    local conf=$1 dir awk_bin_real
+# 这里把 dir 和 logfile 的父目录都预建好，避免这个首装专属的假失败。
+ensure_redis_runtime_dirs() {
+    local conf=$1 awk_bin_real dir logfile owner="" candidate
+
     [[ -n "$conf" && -r "$conf" ]] || return 0
     awk_bin_real=$(awk_bin 2>/dev/null) || return 0
+
+    # 属主：优先 redis，其次 valkey。
+    for candidate in redis valkey; do
+        if getent passwd "$candidate" >/dev/null 2>&1; then owner=$candidate; break; fi
+    done
+
+    # --- dir（数据目录）---
     # shellcheck disable=SC2086
     dir=$($awk_bin_real '
         /^[[:space:]]*dir[[:space:]]+/ && !seen {
             v = $0
             sub(/^[^ \t]+[ \t]+/, "", v)
             gsub(/^["\047]|["\047]$/, "", v)
-            print v
-            seen = 1
+            print v; seen = 1
         }
     ' "$conf" 2>/dev/null || true)
-    [[ -n "$dir" ]] || return 0
-    if [[ ! -d "$dir" ]]; then
-        printf 'Creating Redis data directory %s referenced by %s\n' "$dir" "$conf" >&2
-        mkdir -p "$dir" 2>/dev/null || {
-            printf 'warning: could not create Redis data directory %s\n' "$dir" >&2
-            return 1
-        }
-    fi
-    # 属主：优先用配置/unit 里指定的用户，否则按 redis→valkey 顺序找。
-    local owner=""
-    local candidate
-    for candidate in redis valkey; do
-        if getent passwd "$candidate" >/dev/null 2>&1; then owner=$candidate; break; fi
+
+    # --- logfile（日志文件，取其父目录）---
+    logfile=$(redis_log_file "$conf" 2>/dev/null || true)
+
+    local target logdir=""
+    [[ -n "$logfile" && "$logfile" == */* ]] && logdir=${logfile%/*}
+
+    for target in "$dir" "$logdir"; do
+        [[ -n "$target" && "$target" == /* ]] || continue
+        if [[ ! -d "$target" ]]; then
+            printf 'Creating Redis directory %s referenced by %s\n' "$target" "$conf" >&2
+            mkdir -p "$target" 2>/dev/null || {
+                printf 'warning: could not create Redis directory %s\n' "$target" >&2
+                continue
+            }
+        fi
+        [[ -n "$owner" ]] || continue
+        if [[ -n "$logdir" && "$target" == "$logdir" ]]; then
+            # Debian 的日志目录是 redis:adm 2750
+            chown "$owner:adm" "$target" 2>/dev/null || chown "$owner:$owner" "$target" 2>/dev/null || true
+            chmod 2750 "$target" 2>/dev/null || true
+        else
+            chown "$owner:$owner" "$target" 2>/dev/null || true
+            chmod 0750 "$target" 2>/dev/null || true
+        fi
     done
-    if [[ -n "$owner" ]]; then
-        chown "$owner:$owner" "$dir" 2>/dev/null || true
-    fi
-    chmod 0750 "$dir" 2>/dev/null || true
     return 0
 }
 
@@ -491,6 +504,55 @@ find_free_redis_port() {
         (( port <= 6479 )) || return 1
     done
     printf '%s' "$port"
+}
+
+# 读出配置里的 logfile 路径。redis 启动失败时真正的错误写在这里，
+# journal 里常常只有 systemd 的一句“Main process exited”。
+redis_log_file() {
+    local conf=$1 line
+    [[ -n "$conf" && -r "$conf" ]] || return 1
+    line=$(grep -E '^[[:space:]]*logfile[[:space:]]+' "$conf" 2>/dev/null | tail -n 1) || return 1
+    [[ -n "$line" ]] || return 1
+    line=${line#*logfile}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%\"}; line=${line#\"}
+    line=${line%\'}; line=${line#\'}
+    [[ -n "$line" && "$line" != '""' ]] || return 1
+    printf '%s' "$line"
+}
+
+# 回滚到迁移前的端口。
+#
+# 关键：迁移的起因就是“旧端口被别的进程占用”。如果这个占用依然存在，
+# 回滚等于把 redis 重新指向一个非法端口 —— 必然再次失败，而且 systemd 会
+# 按 Restart= 反复重试，刷出一大片 “bind: Address already in use”，把真正
+# 的失败原因彻底淹没（这正是 WSL Debian 上看到的现象）。
+#
+# 因此：旧端口仍被占用时，保留迁移后的配置（至少 redis 是能起来的），
+# 只返回失败让上层报错；旧端口已释放时才真正回滚。
+rollback_redis_config() {
+    local conf=$1 unit=$2 from_port=$3 have_systemd=$4
+    local backup="${conf}.lagran-backup"
+
+    if [[ -e "$backup" ]]; then
+        if port_listener "$from_port"; then
+            printf 'Port %s is still held by another process; keeping the migrated config instead of rolling back\n' \
+                "$from_port" >&2
+            printf '(rolling back would point Redis at a port it cannot bind; set LAGRAN_REDIS_PORT or REDIS_URL to override)\n' >&2
+            return 1
+        fi
+        cp -a "$backup" "$conf"
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -v "$conf" 2>/dev/null || true
+        fi
+        printf 'Restored original Redis config (%s)\n' "$backup" >&2
+    fi
+    if (( have_systemd )); then
+        "$SYSTEMCTL" restart "$unit" >/dev/null 2>&1 || true
+    else
+        start_redis_without_systemd >/dev/null 2>&1 || true
+    fi
+    return 0
 }
 
 migrate_local_redis_port() {
@@ -535,9 +597,9 @@ migrate_local_redis_port() {
     fi
 
     [[ -e "${conf}.lagran-backup" ]] || cp -a "$conf" "${conf}.lagran-backup"
-    # 首次安装时 redis 的数据目录可能还不存在（见 ensure_redis_data_dir），
-    # 必须在启动前补上，否则 start 会因为配置里的 dir 无效而失败。
-    ensure_redis_data_dir "$conf" || true
+    # 首次安装时 redis 的目录可能还不存在（见 ensure_redis_runtime_dirs），
+    # 必须在启动前补上，否则 start 会因为配置里的 dir/logfile 无效而失败。
+    ensure_redis_runtime_dirs "$conf" || true
     tmp=$(mktemp "${conf}.XXXXXX")
     if grep -Eq '^[[:space:]]*port[[:space:]]+[0-9]+' "$conf"; then
         sed -E "s/^([[:space:]]*)port[[:space:]]+[0-9]+/\1port $to_port/" "$conf" > "$tmp"
@@ -557,25 +619,26 @@ migrate_local_redis_port() {
 
     if (( have_systemd )); then
         if ! "$SYSTEMCTL" start "$unit" >/dev/null 2>&1; then
-            printf 'Failed to start %s after changing it to port %s; restoring original config\n' "$unit" "$to_port" >&2
-            # 把被吞掉的真实原因打出来：最常见的两类是配置文件里的 dir 不存在
-            # 和端口被占用，只报“start 失败”会让用户完全无从下手。
+            printf 'Failed to start %s after changing it to port %s\n' "$unit" "$to_port" >&2
+            # 把被吞掉的真实原因打出来：redis 自己把日志写到配置文件里的
+            # logfile（Debian 默认 /var/log/redis/redis-server.log），
+            # journal 里往往只有 systemd 的转述，两边都看。
             "$SYSTEMCTL" status "$unit" --no-pager -l >&2 2>&1 || true
             journalctl -u "$unit" -n 20 --no-pager >&2 2>&1 || true
-            cp -a "${conf}.lagran-backup" "$conf"
-            if command -v restorecon >/dev/null 2>&1; then
-                restorecon -v "$conf" 2>/dev/null || true
+            local rlog
+            rlog=$(redis_log_file "$conf" 2>/dev/null || true)
+            if [[ -n "$rlog" && -r "$rlog" ]]; then
+                printf '  --- %s (last 20 lines) ---\n' "$rlog" >&2
+                tail -n 20 "$rlog" >&2 || true
             fi
-            "$SYSTEMCTL" start "$unit" >/dev/null 2>&1 || true
+            rollback_redis_config "$conf" "$unit" "$from_port" "$have_systemd" || true
             return 1
         fi
     else
         # 无 systemd：直接按新配置拉起 redis-server/valkey-server。
         start_redis_without_systemd || {
-            printf 'Failed to start Redis/Valkey directly after changing it to port %s; restoring original config\n' \
-                "$to_port" >&2
-            cp -a "${conf}.lagran-backup" "$conf"
-            start_redis_without_systemd >/dev/null 2>&1 || true
+            printf 'Failed to start Redis/Valkey directly after changing it to port %s\n' "$to_port" >&2
+            rollback_redis_config "$conf" "$unit" "$from_port" "$have_systemd" || true
             return 1
         }
     fi
@@ -588,23 +651,20 @@ migrate_local_redis_port() {
         sleep 1
     done
 
-    printf 'Redis/Valkey did not answer PING on migrated port %s; restoring original config. Diagnostics follow\n' \
-        "$to_port" >&2
+    printf 'Redis/Valkey did not answer PING on migrated port %s. Diagnostics follow\n' "$to_port" >&2
     if (( have_systemd )); then
         "$SYSTEMCTL" status "$unit" --no-pager -l >&2 || true
         journalctl -u "$unit" -n 40 --no-pager >&2 || true
     else
         printf '  (systemd is not running; no unit logs to show)\n' >&2
     fi
-    cp -a "${conf}.lagran-backup" "$conf"
-    if command -v restorecon >/dev/null 2>&1; then
-        restorecon -v "$conf" 2>/dev/null || true
+    local rlog
+    rlog=$(redis_log_file "$conf" 2>/dev/null || true)
+    if [[ -n "$rlog" && -r "$rlog" ]]; then
+        printf '  --- %s (last 30 lines) ---\n' "$rlog" >&2
+        tail -n 30 "$rlog" >&2 || true
     fi
-    if (( have_systemd )); then
-        "$SYSTEMCTL" restart "$unit" >/dev/null 2>&1 || true
-    else
-        start_redis_without_systemd >/dev/null 2>&1 || true
-    fi
+    rollback_redis_config "$conf" "$unit" "$from_port" "$have_systemd" || true
     return 1
 }
 
@@ -937,8 +997,8 @@ configure_redis() {
         return 0
     fi
 
-    # 首次安装时 redis 刚被同一个事务装进来，其数据目录可能还没创建。
-    ensure_redis_data_dir "$(local_redis_config_file 2>/dev/null || true)" || true
+    # 首次安装时 redis 刚被同一个事务装进来，dir/logfile 目录可能还没创建。
+    ensure_redis_runtime_dirs "$(local_redis_config_file 2>/dev/null || true)" || true
 
     # 尝试通过 systemd 启动；systemd 不可用时直接用二进制拉起。
     if ! systemd_running; then
