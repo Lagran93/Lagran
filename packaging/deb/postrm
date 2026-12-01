@@ -1,5 +1,12 @@
 #!/bin/sh
 set -e
+case "${1:-}" in
+    remove|purge)
+        # configure 在运行时生成的安装摘要与查看命令，不属于 deb payload。
+        rm -f /var/lib/lagran/install-info.txt
+        rm -f /usr/bin/lagran-control-info
+        ;;
+esac
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi

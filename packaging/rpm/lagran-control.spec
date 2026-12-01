@@ -88,6 +88,9 @@ fi
 if [ "$1" -eq 0 ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
     rm -f /etc/lagran/update.env
+    # configure 在运行时生成的安装摘要与查看命令，不属于 rpm payload。
+    rm -f /var/lib/lagran/install-info.txt
+    rm -f /usr/bin/lagran-control-info
 fi
 
 %files

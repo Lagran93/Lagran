@@ -648,6 +648,108 @@ local_redis_password() {
     ' "$conf"
 }
 
+# ---- 安装摘要的输出与保存 ----
+#
+# 为什么要把摘要存成文件：
+#
+# rpm/dnf 在 %posttrans 之后还会打印 “Verifying …” 和 “Installed:” 列表，
+# zypper 还会打印 “Running post-transaction scripts” 等，所以任何包内脚本都
+# 不可能成为终端的最后一行输出。把摘要写到固定路径，就能随时用一条命令
+# 重新显示，不必在几十行安装日志里往上翻。
+SUMMARY_FILE=/var/lib/lagran/install-info.txt
+
+# 是否给输出加颜色。
+#
+# 注意：scriptlet 里的 stdout 是被重定向的，`[ -t 1 ]` 恒为假，所以不能只用
+# 它判断。这里退而用 TERM + NO_COLOR 约定：交互终端下 TERM 一般有值，
+# 纯文本环境（TERM=dumb / 未设置 / 设置了 NO_COLOR）一律不加转义序列。
+color_enabled() {
+    [[ -n "${NO_COLOR:-}" ]] && return 1
+    [[ "${TERM:-}" == "dumb" ]] && return 1
+    [[ -n "${TERM:-}" ]] || return 1
+    return 0
+}
+
+# 打印安装摘要。
+#
+#   print_summary <title> <rows...>   rows 形如 “key<TAB>value”
+# 整个块用醒目的边框包起来，方便在一屏安装日志里一眼定位。
+print_summary() {
+    local title=$1; shift
+    local c_bold="" c_green="" c_cyan="" c_dim="" c_reset=""
+    if color_enabled; then
+        c_bold=$'\033[1m'; c_green=$'\033[1;32m'; c_cyan=$'\033[1;36m'
+        c_dim=$'\033[2m';  c_reset=$'\033[0m'
+    fi
+    local bar="========================================================"
+    printf '\n%s%s%s\n' "$c_green" "$bar" "$c_reset"
+    printf '%s%s  %s%s\n' "$c_green" "$c_bold" "$title" "$c_reset"
+    printf '%s%s%s\n' "$c_green" "$bar" "$c_reset"
+    local row key value
+    for row in "$@"; do
+        key=${row%%$'\t'*}
+        value=${row#*$'\t'}
+        [[ "$value" == "$row" ]] && value=""
+        if [[ -z "$key" ]]; then
+            # 续行：不对齐冒号，直接缩进，避免出现孤零零的 ": "
+            printf '               %s\n' "$value"
+        else
+            printf '  %s%-12s%s : %s\n' "$c_cyan" "$key" "$c_reset" "$value"
+        fi
+    done
+    printf '%s%s%s\n' "$c_green" "$bar" "$c_reset"
+    printf '  %sRe-show this summary any time:  %slagran-control-info%s\n' \
+        "$c_dim" "$c_bold" "$c_reset"
+    printf '%s%s%s\n\n' "$c_green" "$bar" "$c_reset"
+}
+
+# 把摘要写成纯文本文件（不含颜色），并安装一个 `lagran-control-info`
+# 命令用于随时重新查看。
+save_summary() {
+    local title=$1; shift
+    local dir
+    dir=$(dirname "$SUMMARY_FILE")
+    install -d -o root -g lagran -m 2770 "$dir" 2>/dev/null || true
+
+    {
+        printf '%s\n' "$title"
+        printf '%s\n' "--------------------------------------------------------"
+        local row key value
+        for row in "$@"; do
+            key=${row%%$'\t'*}
+            value=${row#*$'\t'}
+            [[ "$value" == "$row" ]] && value=""
+            if [[ -z "$key" ]]; then
+                printf '               %s\n' "$value"
+            else
+                printf '%-12s : %s\n' "$key" "$value"
+            fi
+        done
+        printf '%s\n' "--------------------------------------------------------"
+        printf 'Generated: %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null || echo unknown)"
+    } > "$SUMMARY_FILE" 2>/dev/null || true
+
+    # 摘要含管理员密码，仅 root 与 lagran 组可读。
+    chown root:lagran "$SUMMARY_FILE" 2>/dev/null || true
+    chmod 0640 "$SUMMARY_FILE" 2>/dev/null || true
+
+    # 提供重新查看的命令。
+    if [[ ! -x /usr/bin/lagran-control-info ]]; then
+        cat > /usr/bin/lagran-control-info <<'INFOEOF'
+#!/bin/sh
+# 显示最近一次 lagran-control 安装/重装生成的信息摘要。
+f=/var/lib/lagran/install-info.txt
+if [ ! -r "$f" ]; then
+    echo "lagran-control: no install summary found at $f" >&2
+    echo "  it is written by /usr/lib/lagran-control/configure" >&2
+    exit 1
+fi
+cat "$f"
+INFOEOF
+        chmod 0755 /usr/bin/lagran-control-info
+    fi
+}
+
 # 探测本机对外可用的 IPv4 地址。
 #
 # 依次尝试四种方式，任一成功即返回：
@@ -1768,23 +1870,20 @@ if [[ -f "$MARKER" && -f "$CONF_FILE" ]]; then
         [[ "$reinstall_redis_shown" == *"://"* ]] || reinstall_redis_shown="redis://${reinstall_redis_shown}"
     fi
 
-    printf '\nLagran Control is already configured; refreshed the existing installation.\n'
-    printf '  Control URL : %s\n' "$reinstall_url"
-    printf '  Admin user  : admin@lagrancdn.com (unchanged)\n'
-    printf '  Config      : %s\n' "$CONF_FILE"
+    re_rows=("Control URL"$'\t'"$reinstall_url"
+             "Admin user"$'\t'"admin@lagrancdn.com (password unchanged)"
+             "Config"$'\t'"$CONF_FILE")
     if [[ -n "$reinstall_db_host" ]]; then
-        printf '  Database    : postgres://%s/%s\n' "$reinstall_db_host" "${reinstall_db_name:-lagran}"
+        re_rows+=("Database"$'\t'"postgres://$reinstall_db_host/${reinstall_db_name:-lagran}")
     fi
     if [[ -n "$reinstall_redis_shown" ]]; then
-        printf '  Redis       : %s\n' "$reinstall_redis_shown"
+        re_rows+=("Redis"$'\t'"$reinstall_redis_shown")
     fi
-    printf '\n  The admin password was NOT changed; it is the one shown when this\n'
-    printf '  installation was first set up.\n'
-    printf '  To reset the admin password:\n'
-    printf '    sudo -u postgres psql -p %s -d %s \\\n' \
-        "${reinstall_db_port:-5432}" "${reinstall_db_name:-lagran}"
-    printf '      -c '"'"'select id, email from users order by id limit 5;'"'"'\n'
-    printf '  or remove %s and re-run this installer to generate a new one.\n\n' "$MARKER"
+    re_rows+=("Reset pass"$'\t'"sudo -u postgres psql -p ${reinstall_db_port:-5432} -d ${reinstall_db_name:-lagran}")
+    re_rows+=(""$'\t'"  -c 'select id, email from users order by id limit 5;'")
+    re_rows+=(""$'\t'"or remove $MARKER and re-run to generate a new password")
+    save_summary "Lagran Control is already configured (refreshed)" "${re_rows[@]}"
+    print_summary "Lagran Control is already configured (refreshed)" "${re_rows[@]}"
     exit 0
 fi
 
@@ -1907,26 +2006,28 @@ bind_host=${FINAL_BIND%:*}
 bind_host=${bind_host#[}
 bind_host=${bind_host%]}
 
-printf '\nLagran Control installation complete\n'
-printf '  Control URL : %s\n' "$control_url"
-printf '  Admin user  : %s\n' "$ADMIN_EMAIL"
-printf '  Admin pass  : %s\n' "$ADMIN_PASS"
+# 组装摘要行，打印并落盘。
+summary_rows=("Control URL"$'\t'"$control_url"
+              "Admin user"$'\t'"$ADMIN_EMAIL"
+              "Admin pass"$'\t'"$ADMIN_PASS")
 if [[ -n "${LAGRAN_DATABASE_URL:-}" ]]; then
-    printf '  Database    : external PostgreSQL (LAGRAN_DATABASE_URL)\n'
+    summary_rows+=("Database"$'\t'"external PostgreSQL (LAGRAN_DATABASE_URL)")
 else
-    printf '  Database    : local PostgreSQL (database lagran, port %s)\n' "$PG_PORT"
+    summary_rows+=("Database"$'\t'"local PostgreSQL (database lagran, port $PG_PORT)")
 fi
 if [[ -n "$REDIS_URL" ]]; then
-    printf '  Redis       : %s\n' "${REDIS_URL%%@*}"  # 去掉密码部分
+    summary_rows+=("Redis"$'\t'"${REDIS_URL%%@*}")
 else
-    printf '  Redis       : unavailable; built-in fallbacks are active\n'
+    summary_rows+=("Redis"$'\t'"unavailable; built-in fallbacks are active")
 fi
 if [[ "$bind_host" == "127.0.0.1" || "$bind_host" == "localhost" || "$bind_host" == "::1" ]]; then
-    printf '  Listen      : %s (loopback only)\n' "$FINAL_BIND"
-    printf '  To expose   : set CONTROL_BIND=0.0.0.0:%s and reinstall, or put a reverse proxy in front of 127.0.0.1:%s\n' "$PORT" "$PORT"
+    summary_rows+=("Listen"$'\t'"$FINAL_BIND (loopback only)")
+    summary_rows+=("To expose"$'\t'"set CONTROL_BIND=0.0.0.0:$PORT and reinstall, or front 127.0.0.1:$PORT with a reverse proxy")
 else
-    printf '  Listen      : %s (exposed on network)\n' "$FINAL_BIND"
-    printf '  Security    : ensure a firewall and/or reverse proxy is in place\n'
+    summary_rows+=("Listen"$'\t'"$FINAL_BIND (exposed on network)")
+    summary_rows+=("Security"$'\t'"ensure a firewall and/or reverse proxy is in place")
 fi
+save_summary "Lagran Control installation complete" "${summary_rows[@]}"
+print_summary "Lagran Control installation complete" "${summary_rows[@]}"
 printf '  Save this password now; it is not shown again.\n\n'
 unset ADMIN_PASS PG_PASSWORD
