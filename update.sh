@@ -6,11 +6,11 @@
 set -Eeuo pipefail
 umask 077
 
-PREFIX="${LAGRAN_PREFIX:-/opt/lagran}"
+PREFIX="${LAGRAN_PREFIX:-/usr}"
 CONF_DIR="/etc/lagran"
 REPO="${LAGRAN_UPDATE_REPO:-Lagran93/Lagran}"
-REQUEST="${LAGRAN_UPDATE_REQUEST_PATH:-/var/lib/lagran/update.request}"
-STATUS="${LAGRAN_UPDATE_STATUS_PATH:-/var/lib/lagran/update.status}"
+REQUEST="${LAGRAN_UPDATE_REQUEST_PATH:-/var/lib/lagran/control/update.request}"
+STATUS="${LAGRAN_UPDATE_STATUS_PATH:-/var/lib/lagran/control/update.status}"
 DATA_DIR="${LAGRAN_DATA_DIR:-/var/lib/lagran}"
 UPDATE_BINARIES="${LAGRAN_UPDATE_BINARIES:-lagran-control lagran-edge lagran-dns}"
 WORK=""

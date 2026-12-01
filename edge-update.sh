@@ -4,11 +4,11 @@
 set -Eeuo pipefail
 umask 077
 
-PREFIX="${LAGRAN_PREFIX:-/opt/lagran}"
+PREFIX="${LAGRAN_PREFIX:-/usr}"
 DATA_DIR="${LAGRAN_DATA_DIR:-/var/lib/lagran}"
 REPO="${LAGRAN_UPDATE_REPO:-Lagran93/Lagran}"
-REQUEST="${EDGE_UPDATE_REQUEST_PATH:-${DATA_DIR}/edge-update.request}"
-STATUS="${EDGE_UPDATE_STATUS_PATH:-${DATA_DIR}/edge-update.status}"
+REQUEST="${EDGE_UPDATE_REQUEST_PATH:-${DATA_DIR}/edge/edge-update.request}"
+STATUS="${EDGE_UPDATE_STATUS_PATH:-${DATA_DIR}/edge/edge-update.status}"
 WORK=""
 TAG=""
 

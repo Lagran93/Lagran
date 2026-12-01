@@ -1,0 +1,18 @@
+# Lagran CDN edge access log.
+#
+# The edge keeps the access-log file open for its whole lifetime, so rotate
+# with copytruncate instead of renaming: the running process keeps writing to
+# the same inode. The file lives in the setgid /var/log/lagran directory and is
+# created by the lagran-edge service user (0600), so rotation runs as that user.
+#
+# ACCESS_LOG_PATH 从 edge.env 读取；改成别的路径时这份配置也要同步修改。
+/var/log/lagran/edge-access.log {
+    su lagran-edge lagran
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

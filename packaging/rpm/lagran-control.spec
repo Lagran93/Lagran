@@ -57,6 +57,7 @@ install -D -m 0644 %{_sourcedir}/lagran-control.service %{buildroot}%{_prefix}/l
 install -D -m 0644 %{_sourcedir}/lagran-update.service %{buildroot}%{_prefix}/lib/systemd/system/lagran-update.service
 install -D -m 0644 %{_sourcedir}/lagran-update.path %{buildroot}%{_prefix}/lib/systemd/system/lagran-update.path
 install -D -m 0755 %{_sourcedir}/update.sh %{buildroot}%{_bindir}/lagran-update
+install -D -m 0644 %{_sourcedir}/lagran-control.logrotate %{buildroot}%{_sysconfdir}/logrotate.d/lagran-control
 
 %pre
 getent group lagran >/dev/null 2>&1 || groupadd --system lagran
@@ -101,6 +102,7 @@ fi
 %attr(0644,root,root) %{_prefix}/lib/systemd/system/lagran-update.service
 %attr(0644,root,root) %{_prefix}/lib/systemd/system/lagran-update.path
 %attr(0755,root,root) %{_bindir}/lagran-update
+%config(noreplace) %{_sysconfdir}/logrotate.d/lagran-control
 
 %posttrans
 if [ -f /var/cache/lagran-install-info.txt ]; then

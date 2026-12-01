@@ -33,6 +33,7 @@ install -D -m 0644 %{_sourcedir}/lagran-edge.service %{buildroot}%{_prefix}/lib/
 install -D -m 0644 %{_sourcedir}/lagran-edge-update.service %{buildroot}%{_prefix}/lib/systemd/system/lagran-edge-update.service
 install -D -m 0644 %{_sourcedir}/lagran-edge-update.path %{buildroot}%{_prefix}/lib/systemd/system/lagran-edge-update.path
 install -D -m 0755 %{_sourcedir}/edge-update.sh %{buildroot}%{_bindir}/lagran-edge-update
+install -D -m 0644 %{_sourcedir}/lagran-edge.logrotate %{buildroot}%{_sysconfdir}/logrotate.d/lagran-edge
 
 %post
 # NODE_ID / NODE_REGION / CONTROL_URL / AGENT_TOKEN 由 dnf 命令行上的环境变量
@@ -66,3 +67,4 @@ fi
 %attr(0644,root,root) %{_prefix}/lib/systemd/system/lagran-edge-update.service
 %attr(0644,root,root) %{_prefix}/lib/systemd/system/lagran-edge-update.path
 %attr(0755,root,root) %{_bindir}/lagran-edge-update
+%config(noreplace) %{_sysconfdir}/logrotate.d/lagran-edge

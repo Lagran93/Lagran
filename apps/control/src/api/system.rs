@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const DEFAULT_REPO: &str = "Lagran93/Lagran";
-const DEFAULT_REQUEST: &str = "/var/lib/lagran/update.request";
-const DEFAULT_STATUS: &str = "/var/lib/lagran/update.status";
+const DEFAULT_REQUEST: &str = "/var/lib/lagran/control/update.request";
+const DEFAULT_STATUS: &str = "/var/lib/lagran/control/update.status";
 
 fn forbidden() -> (StatusCode, Json<Value>) {
     (StatusCode::FORBIDDEN, Json(json!({"error": "forbidden"})))
@@ -74,7 +74,7 @@ fn update_active(state: &str) -> bool {
 
 fn updater_available() -> bool {
     let helper = std::env::var("LAGRAN_UPDATE_HELPER")
-        .unwrap_or_else(|_| "/opt/lagran/bin/lagran-update".to_string());
+        .unwrap_or_else(|_| "/usr/bin/lagran-update".to_string());
     std::path::Path::new(&helper).is_file()
 }
 

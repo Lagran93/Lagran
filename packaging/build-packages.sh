@@ -56,10 +56,12 @@ install -D -m 0644 "$ROOT/packaging/control/lagran-control.service" "$DEB/lib/sy
 install -D -m 0644 "$ROOT/packaging/control/lagran-update.service" "$DEB/lib/systemd/system/lagran-update.service"
 install -D -m 0644 "$ROOT/packaging/control/lagran-update.path" "$DEB/lib/systemd/system/lagran-update.path"
 install -D -m 0755 "$ROOT/update.sh" "$DEB/usr/bin/lagran-update"
+install -D -m 0644 "$ROOT/packaging/control/logrotate.d/lagran-control" "$DEB/etc/logrotate.d/lagran-control"
 install -D -m 0644 "$ROOT/packaging/deb/postinst" "$DEB/DEBIAN/postinst"
 install -D -m 0644 "$ROOT/packaging/deb/prerm" "$DEB/DEBIAN/prerm"
 install -D -m 0644 "$ROOT/packaging/deb/postrm" "$DEB/DEBIAN/postrm"
 sed "s/@VERSION@/$DEB_VERSION/" "$ROOT/packaging/deb/control" > "$DEB/DEBIAN/control"
+printf '/etc/logrotate.d/lagran-control\n' > "$DEB/DEBIAN/conffiles"
 chmod 0755 "$DEB/DEBIAN/postinst" "$DEB/DEBIAN/prerm" "$DEB/DEBIAN/postrm"
 dpkg-deb --root-owner-group --build "$DEB" "$OUTPUT/lagran-control_${DEB_VERSION}_amd64.deb" >/dev/null
 
@@ -72,10 +74,12 @@ install -D -m 0644 "$ROOT/packaging/edge/lagran-edge.service" "$DEB_EDGE/lib/sys
 install -D -m 0644 "$ROOT/packaging/edge/lagran-edge-update.service" "$DEB_EDGE/lib/systemd/system/lagran-edge-update.service"
 install -D -m 0644 "$ROOT/packaging/edge/lagran-edge-update.path" "$DEB_EDGE/lib/systemd/system/lagran-edge-update.path"
 install -D -m 0755 "$ROOT/edge-update.sh" "$DEB_EDGE/usr/bin/lagran-edge-update"
+install -D -m 0644 "$ROOT/packaging/edge/logrotate.d/lagran-edge" "$DEB_EDGE/etc/logrotate.d/lagran-edge"
 install -D -m 0755 "$ROOT/packaging/deb/edge.postinst" "$DEB_EDGE/DEBIAN/postinst"
 install -D -m 0755 "$ROOT/packaging/deb/edge.prerm" "$DEB_EDGE/DEBIAN/prerm"
 install -D -m 0755 "$ROOT/packaging/deb/edge.postrm" "$DEB_EDGE/DEBIAN/postrm"
 sed "s/@VERSION@/$DEB_VERSION/" "$ROOT/packaging/deb/edge.control" > "$DEB_EDGE/DEBIAN/control"
+printf '/etc/logrotate.d/lagran-edge\n' > "$DEB_EDGE/DEBIAN/conffiles"
 dpkg-deb --root-owner-group --build "$DEB_EDGE" "$OUTPUT/lagran-edge_${DEB_VERSION}_amd64.deb" >/dev/null
 
 # ---------------------------------------------------------------- RPM：control + edge
@@ -91,6 +95,7 @@ if command -v rpmbuild >/dev/null; then
     install -m 0644 "$ROOT/packaging/control/lagran-update.service" "$TOP/SOURCES/lagran-update.service"
     install -m 0644 "$ROOT/packaging/control/lagran-update.path" "$TOP/SOURCES/lagran-update.path"
     install -m 0644 "$ROOT/update.sh" "$TOP/SOURCES/update.sh"
+    install -m 0644 "$ROOT/packaging/control/logrotate.d/lagran-control" "$TOP/SOURCES/lagran-control.logrotate"
     install -m 0644 "$ROOT/packaging/rpm/lagran-control.spec" "$TOP/SPECS/lagran-control.spec"
 
     # edge 的源文件（文件名与 control 区分，避免同一个 SOURCES 目录冲突）
@@ -101,6 +106,7 @@ if command -v rpmbuild >/dev/null; then
     install -m 0644 "$ROOT/packaging/edge/lagran-edge-update.service" "$TOP/SOURCES/lagran-edge-update.service"
     install -m 0644 "$ROOT/packaging/edge/lagran-edge-update.path" "$TOP/SOURCES/lagran-edge-update.path"
     install -m 0755 "$ROOT/edge-update.sh" "$TOP/SOURCES/edge-update.sh"
+    install -m 0644 "$ROOT/packaging/edge/logrotate.d/lagran-edge" "$TOP/SOURCES/lagran-edge.logrotate"
     install -m 0644 "$ROOT/packaging/rpm/lagran-edge.spec" "$TOP/SPECS/lagran-edge.spec"
 
     for spec in lagran-control.spec lagran-edge.spec; do

@@ -1,0 +1,16 @@
+# Lagran CDN control fallback log.
+#
+# 正常 systemd 安装由 journald 收集日志，这个文件只会在没有 systemd 的主机
+# （WSL / 容器）上由 /usr/lib/lagran-control/configure 创建并追加。
+# 控制进程一直持有该文件，所以用 copytruncate 轮转；文件属主是
+# lagran-control:lagran-control，目录 /var/log/lagran 属组是 lagran。
+/var/log/lagran/lagran-control.log {
+    su lagran-control lagran
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

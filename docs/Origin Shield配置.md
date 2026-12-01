@@ -112,7 +112,7 @@ NODE_ID=shield-01
 NODE_REGION=cn-east
 
 LARGE_CACHE_ENABLED=true
-LARGE_CACHE_DIR=/var/lib/lagran/large-cache
+LARGE_CACHE_DIR=/var/lib/lagran/edge/large-cache
 
 LARGE_CACHE_MIN_OBJECT_BYTES=8388608
 LARGE_CACHE_MAX_OBJECT_BYTES=1073741824
@@ -158,7 +158,7 @@ sudo systemctl status lagran-edge
 验证配置：
 
 ```bash
-/opt/lagran/bin/lagran-edge --check-config
+/usr/bin/lagran-edge --check-config
 ```
 
 应看到：

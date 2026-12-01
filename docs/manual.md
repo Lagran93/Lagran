@@ -82,13 +82,14 @@ lagran-dns:53（权威 DNS）── /api/v1/schedule → lagran-control
 
 | 路径 | 内容 |
 |---|---|
-| `/opt/lagran/bin` | `lagran-control`、`lagran-edge`、`lagran-dns`、更新助手 |
+| `/usr/bin` | `lagran-control`、`lagran-edge`、`lagran-dns`、更新助手（脚本与 deb/rpm 默认） |
 | `/opt/lagran/web` | 前端静态文件 |
 | `/etc/lagran` | `control.env`、`edge.env`、`dns.env` |
 | `/var/lib/lagran` | 工作目录、证书、普通缓存、大对象缓存 |
 | `/var/lib/lagran/certs` | 边缘证书 |
 | `/var/lib/lagran/cache` | 普通磁盘缓存（`CACHE_BACKEND=disk/hybrid`） |
-| `/var/lib/lagran/large-cache` | 大对象缓存 |
+| `/var/lib/lagran/edge/large-cache` | 大对象缓存 |
+| `/var/log/lagran` | 服务日志目录（root:lagran 2770；Edge 访问日志、无 systemd 时的 control 兜底日志） |
 | `/var/lib/lagran/maxmind` | 建议的 WAF Geo/ASN 数据库目录（用 `GEOIP_*_DB` 指向） |
 
 systemd 服务：
@@ -459,7 +460,7 @@ no_store  当前实现按请求阶段非 cache 处理：回源且不写入缓存
 
 ```env
 LARGE_CACHE_ENABLED=true
-LARGE_CACHE_DIR=/var/lib/lagran/large-cache
+LARGE_CACHE_DIR=/var/lib/lagran/edge/large-cache
 LARGE_CACHE_MAX_BYTES=21474836480
 LARGE_CACHE_MIN_FREE_BYTES=1073741824
 LARGE_CACHE_FILL_QUEUE_TOTAL_BYTES=268435456
@@ -1957,7 +1958,7 @@ Pragma: no-cache
 
 ```env
 LARGE_CACHE_ENABLED=true
-LARGE_CACHE_DIR=/var/lib/lagran/large-cache
+LARGE_CACHE_DIR=/var/lib/lagran/edge/large-cache
 LARGE_CACHE_MIN_OBJECT_BYTES=8388608
 LARGE_CACHE_MAX_OBJECT_BYTES=1073741824
 LARGE_CACHE_MAX_BYTES=21474836480
@@ -3138,10 +3139,13 @@ journalctl -u lagran-dns -f
 Edge 访问日志：
 
 ```env
-ACCESS_LOG_PATH=/var/lib/lagran/access.log
+ACCESS_LOG_PATH=/var/log/lagran/edge-access.log
 ACCESS_LOG_JSON=false
 ACCESS_LOG_REPORT=true
 ```
+
+访问日志文件由 `/etc/logrotate.d/lagran-edge` 按周轮转、保留 4 份（`copytruncate`，
+因为 Edge 进程一直持有该文件）。改成别的 `ACCESS_LOG_PATH` 时要同步改这份配置。
 
 如果 `ACCESS_LOG_PATH` 留空，只写 tracing。
 
@@ -3301,8 +3305,8 @@ sudo systemctl reload caddy
 大对象目录手动确认：
 
 ```bash
-du -sh /var/lib/lagran/large-cache
-find /var/lib/lagran/large-cache -name '*.meta.json' | wc -l
+du -sh /var/lib/lagran/edge/large-cache
+find /var/lib/lagran/edge/large-cache -name '*.meta.json' | wc -l
 ```
 
 不要在运行中直接 `rm` 大量缓存，优先用 purge，避免元数据不一致。
@@ -3849,7 +3853,7 @@ curl -sS -X POST https://console.example.com/api/v1/prefetch \
 ### 13.5 查看大缓存 meta
 
 ```bash
-find /var/lib/lagran/large-cache -name '*.meta.json' \
+find /var/lib/lagran/edge/large-cache -name '*.meta.json' \
   -exec jq -c '{key,content_length,complete,segments}' {} \; \
   | grep 'file.mp4'
 ```

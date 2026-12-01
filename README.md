@@ -110,7 +110,7 @@ sudo dnf install ./lagran-control-<version>*.rpm
 脚本安装默认路径：
 
 ```text
-/opt/lagran/bin       二进制
+/usr/bin              二进制（control / edge / dns 与更新助手）
 /opt/lagran/web       前端静态文件
 /etc/lagran           control.env / edge.env / dns.env
 /var/lib/lagran       缓存、证书、运行数据
@@ -151,7 +151,7 @@ sudo env NODE_ID=edge-01 NODE_REGION=cn-east-1 \
 
 ```env
 LARGE_CACHE_ENABLED=true
-LARGE_CACHE_DIR=/var/lib/lagran/large-cache
+LARGE_CACHE_DIR=/var/lib/lagran/edge/large-cache
 LARGE_CACHE_MIN_OBJECT_BYTES=8388608
 LARGE_CACHE_MAX_OBJECT_BYTES=1073741824
 # 逻辑容量硬上限；writer 还会检查 LARGE_CACHE_MIN_FREE_BYTES
@@ -200,7 +200,7 @@ Shield 节点配置：
 
 ```env
 LARGE_CACHE_ENABLED=true
-LARGE_CACHE_DIR=/var/lib/lagran/large-cache
+LARGE_CACHE_DIR=/var/lib/lagran/edge/large-cache
 LARGE_CACHE_MAX_BYTES=21474836480
 LARGE_CACHE_MIN_FREE_BYTES=1073741824
 
