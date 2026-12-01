@@ -1658,11 +1658,64 @@ if [[ ! -f "$MARKER" || ! -f "$CONF_FILE" ]]; then
     preflight_standard_ports
 fi
 
+# 重装 / 升级：数据库与管理员账号都已存在。
+#
+# 这里刻意不重新生成管理员密码——那会把用户已经在用的凭据作废。但也必须
+# 清楚地告诉用户“这次没有新密码、去哪里看信息”，否则看起来就像安装没
+# 完成（早期版本直接 exit 0，终端上只剩一行 lagran-update 的提示）。
 if [[ -f "$MARKER" && -f "$CONF_FILE" ]]; then
     install_update_helper
     service_reload
-    service_start_control
-    service_restart_control
+    service_start_control || true
+    service_restart_control || true
+
+    # 从已有配置里读出当前监听地址，用于展示。
+    local_bind=$(sed -n 's/^CONTROL_BIND="\(.*\)"$/\1/p' "$CONF_FILE" 2>/dev/null | tail -n 1)
+    local_bind=${local_bind:-<from $CONF_FILE>}
+    local_bind_host=${local_bind%:*}
+    local_bind_port=${local_bind##*:}
+    if [[ -n "${CONTROL_PUBLIC_URL:-}" ]]; then
+        reinstall_url=${CONTROL_PUBLIC_URL%/}
+    elif [[ "$local_bind_host" == "127.0.0.1" || "$local_bind_host" == "localhost" || "$local_bind_host" == "::1" ]]; then
+        reinstall_url="http://127.0.0.1:${local_bind_port}"
+    else
+        reinstall_url="http://<server-ip>:${local_bind_port}"
+    fi
+
+    reinstall_db_url="" reinstall_db_host="" reinstall_db_port="" reinstall_db_name=""
+    reinstall_db_url=$(sed -n 's/^DATABASE_URL="\(.*\)"$/\1/p' "$CONF_FILE" 2>/dev/null | tail -n 1)
+    # 只展示 host:port/dbname，绝不打印密码。
+    if [[ "$reinstall_db_url" =~ @([^/]*)/([^?]*) ]]; then
+        reinstall_db_host=${BASH_REMATCH[1]}
+        reinstall_db_name=${BASH_REMATCH[2]}
+        reinstall_db_port=${reinstall_db_host##*:}
+        [[ "$reinstall_db_port" == "$reinstall_db_host" ]] && reinstall_db_port=""
+    fi
+    reinstall_redis_url="" reinstall_redis_shown=""
+    reinstall_redis_url=$(sed -n 's/^REDIS_URL="\(.*\)"$/\1/p' "$CONF_FILE" 2>/dev/null | tail -n 1)
+    if [[ -n "$reinstall_redis_url" ]]; then
+        # 去掉凭据后已经带 scheme（redis://host:port/db），不要再加前缀。
+        reinstall_redis_shown=${reinstall_redis_url##*@}
+        [[ "$reinstall_redis_shown" == *"://"* ]] || reinstall_redis_shown="redis://${reinstall_redis_shown}"
+    fi
+
+    printf '\nLagran Control is already configured; refreshed the existing installation.\n'
+    printf '  Control URL : %s\n' "$reinstall_url"
+    printf '  Admin user  : admin@lagrancdn.com (unchanged)\n'
+    printf '  Config      : %s\n' "$CONF_FILE"
+    if [[ -n "$reinstall_db_host" ]]; then
+        printf '  Database    : postgres://%s/%s\n' "$reinstall_db_host" "${reinstall_db_name:-lagran}"
+    fi
+    if [[ -n "$reinstall_redis_shown" ]]; then
+        printf '  Redis       : %s\n' "$reinstall_redis_shown"
+    fi
+    printf '\n  The admin password was NOT changed; it is the one shown when this\n'
+    printf '  installation was first set up.\n'
+    printf '  To reset the admin password:\n'
+    printf '    sudo -u postgres psql -p %s -d %s \\\n' \
+        "${reinstall_db_port:-5432}" "${reinstall_db_name:-lagran}"
+    printf '      -c '"'"'select id, email from users order by id limit 5;'"'"'\n'
+    printf '  or remove %s and re-run this installer to generate a new one.\n\n' "$MARKER"
     exit 0
 fi
 
