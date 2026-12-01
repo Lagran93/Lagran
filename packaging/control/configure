@@ -1901,6 +1901,11 @@ fi
 install -o root -g root -m 0600 /dev/null "$MARKER"
 
 control_url=$(control_url_for_bind "$FINAL_BIND" "${CONTROL_PUBLIC_URL:-}")
+# 监听主机部分，用于判断是回环还是对外暴露（下面的 Listen 提示要用）。
+# 注意 [::]:8080 这种 IPv6 写法要去掉方括号。
+bind_host=${FINAL_BIND%:*}
+bind_host=${bind_host#[}
+bind_host=${bind_host%]}
 
 printf '\nLagran Control installation complete\n'
 printf '  Control URL : %s\n' "$control_url"
