@@ -383,10 +383,19 @@ ensure_accounts() {
 }
 
 systemctl_unit_exists() {
-    local unit=$1 dir
+    local unit=$1 dir template
     for dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
         [[ -e "$dir/$unit" ]] && return 0
     done
+    # 实例化单元（openSUSE/SLES 的 redis@default.service）没有独立文件，只存在
+    # 模板 redis@.service；按模板再查一次，否则会被当成“系统里没有这个服务”，
+    # configure 就会跳过启动并直接失败。
+    if [[ "$unit" == *@*.service ]]; then
+        template="${unit%%@*}@.service"
+        for dir in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+            [[ -e "$dir/$template" ]] && return 0
+        done
+    fi
     return 1
 }
 
@@ -621,21 +630,64 @@ port_held_by_redis_process() {
 }
 
 local_redis_config_file() {
-    if [[ -f /etc/redis/redis.conf ]]; then
-        printf '%s' /etc/redis/redis.conf
-    elif [[ -f /etc/valkey/valkey.conf ]]; then
-        printf '%s' /etc/valkey/valkey.conf
-    elif [[ -f /etc/redis.conf ]]; then
-        # RHEL 系（老版本 redis 包）把配置直接放在 /etc/redis.conf
-        printf '%s' /etc/redis.conf
-    else
+    local candidate
+    # openSUSE/SLES 用实例化布局：/etc/redis/<instance>.conf + redis@<instance>.service。
+    # 包里没有 redis.conf，只有 redis.default.conf.template，所以必须知道这套命名。
+    for candidate in /etc/redis/default.conf /etc/redis/redis.conf /etc/valkey/valkey.conf /etc/redis.conf; do
+        if [[ -f "$candidate" ]]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    # 其它实例名
+    for candidate in /etc/redis/*.conf /etc/valkey/*.conf; do
+        if [[ -f "$candidate" ]]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 是否使用 openSUSE/SLES 的 redis 实例化单元。
+#
+# 判据：存在 redis@.service（或 valkey@.service）模板，且没有单例的
+# redis.service / redis-server.service。Debian 与 RHEL 都是单例，不会误判。
+redis_uses_instance_units() {
+    if ! systemctl_unit_exists redis@.service && ! systemctl_unit_exists valkey@.service; then
         return 1
     fi
+    if systemctl_unit_exists redis.service || systemctl_unit_exists redis-server.service; then
+        return 1
+    fi
+    return 0
+}
+
+# 从实例配置路径反推实例名（/etc/redis/default.conf -> default）。
+redis_instance_name() {
+    local conf=${1:-}
+    if [[ -z "$conf" ]]; then
+        conf=$(local_redis_config_file 2>/dev/null || true)
+    fi
+    [[ -n "$conf" && "$conf" == /etc/redis/*.conf && "$conf" != /etc/redis/redis.conf ]] || return 1
+    conf=${conf##*/}
+    printf '%s' "${conf%.conf}"
 }
 
 local_redis_service() {
     local conf=${1:-$(local_redis_config_file 2>/dev/null || true)}
-    local unit
+    local unit instance
+    # openSUSE/SLES：实例化单元 redis@<instance>.service（valkey 包则是 valkey@…）
+    if redis_uses_instance_units; then
+        instance=$(redis_instance_name "$conf" 2>/dev/null || true)
+        instance=${instance:-default}
+        if systemctl_unit_exists "valkey@${instance}.service"; then
+            printf 'valkey@%s.service' "$instance"
+        else
+            printf 'redis@%s.service' "$instance"
+        fi
+        return 0
+    fi
     if [[ "$conf" == /etc/valkey/* ]]; then
         for unit in valkey.service redis.service redis-server.service; do
             systemctl_unit_exists "$unit" && { printf '%s' "$unit"; return 0; }
@@ -715,12 +767,89 @@ ensure_redis_runtime_dirs() {
     return 0
 }
 
+# 确保 openSUSE/SLES 的 redis 实例配置存在。
+#
+# 这些发行版的 redis 包只提供模板（/etc/redis/redis.default.conf.template），
+# 不会生成可启动的 /etc/redis/<instance>.conf；直接 systemctl start redis@default
+# 会因为读不到配置而失败。这里按 README.SUSE 的约定生成实例配置，并把端口、
+# pidfile、日志、数据目录固定下来。
+#
+# 模板 include 了 redis 上游默认配置（daemonize yes），与 unit 的 Type=notify
+# 冲突，所以覆盖块里必须显式写 daemonize no。
+ensure_redis_instance_config() {
+    local port=$1 conf template instance marker line owner
+    instance=$(redis_instance_name 2>/dev/null || true)
+    instance=${instance:-default}
+    conf=/etc/redis/${instance}.conf
+    marker='# --- lagran-control (managed) ---'
+
+    if [[ ! -f "$conf" ]]; then
+        for template in "/etc/redis/redis.${instance}.conf.template" \
+                        "/etc/redis/${instance}.conf.example" \
+                        /etc/redis/redis.default.conf.template; do
+            [[ -f "$template" ]] && break
+        done
+        if [[ -f "$template" ]]; then
+            install -m 0640 "$template" "$conf" || return 1
+            printf 'Created Redis instance config %s from %s\n' "$conf" "$template" >&2
+        else
+            : > "$conf" || return 1
+            chmod 0640 "$conf" 2>/dev/null || true
+            printf 'warning: no Redis instance template found; wrote a minimal %s\n' "$conf" >&2
+        fi
+    fi
+    if group_exists redis; then
+        chown root:redis "$conf" 2>/dev/null || true
+    elif group_exists valkey; then
+        chown root:valkey "$conf" 2>/dev/null || true
+    fi
+
+    # 覆盖块永远写在文件末尾；重跑时先把它整段删掉，避免重复堆积。
+    if grep -qxF "$marker" "$conf"; then
+        line=$(grep -nxF "$marker" "$conf" | head -n 1 | cut -d: -f1)
+        if [[ "$line" =~ ^[0-9]+$ ]]; then
+            head -n $((line - 1)) "$conf" > "${conf}.lagran-tmp" && mv -f "${conf}.lagran-tmp" "$conf"
+        fi
+    fi
+
+    # 已经有 pidfile/logfile/dir 的配置保持原样（可能是管理员自建的实例），
+    # 只在缺的时候补。daemonize/port 必须由我们管：unit 是 Type=notify，
+    # 端口则来自 preflight 选出的可用端口。
+    local has_pid=0 has_log=0 has_dir=0
+    grep -qE '^[[:space:]]*pidfile[[:space:]]+' "$conf" && has_pid=1
+    grep -qE '^[[:space:]]*logfile[[:space:]]+' "$conf" && has_log=1
+    grep -qE '^[[:space:]]*dir[[:space:]]+' "$conf" && has_dir=1
+
+    {
+        printf '\n%s\n' "$marker"
+        printf 'daemonize no\n'
+        printf 'supervised systemd\n'
+        printf 'port %s\n' "$port"
+    } >> "$conf"
+    (( has_pid )) || printf 'pidfile /run/redis/%s.pid\n' "$instance" >> "$conf"
+    (( has_log )) || printf 'logfile /var/log/redis/%s.log\n' "$instance" >> "$conf"
+    (( has_dir )) || printf 'dir /var/lib/redis/%s\n' "$instance" >> "$conf"
+
+    owner=redis
+    user_exists "$owner" || owner=valkey
+    if user_exists "$owner"; then
+        # unit 以 redis 身份运行；/run/redis 平时由 tmpfiles 建，装完还没重启时
+        # 目录不存在，Redis 会因为写不了 pidfile 直接退出。
+        install -d -o "$owner" -g "$owner" -m 0755 /run/redis 2>/dev/null || true
+        install -d -o "$owner" -g "$owner" -m 0755 /var/log/redis 2>/dev/null || true
+        install -d -o "$owner" -g "$owner" -m 0750 "/var/lib/redis/${instance}" 2>/dev/null || true
+    fi
+    printf '%s' "$conf"
+}
+
 local_redis_config_port() {
     local conf awk_bin_real
     conf=$(local_redis_config_file) || return 1
     awk_bin_real=$(awk_bin) || return 1
+    # Redis 对同名指令取最后一条，这里也必须取最后一条：openSUSE 的实例模板里
+    # 有一条 port，configure 追加的覆盖块里还有一条。
     # shellcheck disable=SC2086
-    $awk_bin_real '$1 == "port" && $2 ~ /^[0-9]+$/ && !seen { print $2; seen = 1 }' "$conf"
+    $awk_bin_real '$1 == "port" && $2 ~ /^[0-9]+$/ { p = $2 } END { if (p != "") print p }' "$conf"
 }
 
 local_redis_password() {
@@ -949,7 +1078,7 @@ redis_log_file() {
 # 迁移于是永远失败（WSL 无 systemd 的 Oracle Linux 上必现）。
 start_redis_without_systemd() {
     local port=${1:-$REDIS_PORT}
-    local config conf_port server
+    local config server service_user="" candidate
     config=$(local_redis_config_file 2>/dev/null || true)
     server=$(redis_server_bin) || {
         printf 'Neither redis-server nor valkey-server is runnable; %s\n' \
@@ -961,15 +1090,23 @@ start_redis_without_systemd() {
             "$port" >&2
         return 1
     fi
+    # 以服务用户身份启动：root 写出的 RDB/AOF 会让之后 systemd 以 redis 身份
+    # 启动的实例没有写权限（openSUSE/SLES 的实例单元就是 redis:redis）。
+    for candidate in redis valkey; do
+        if user_exists "$candidate"; then service_user=$candidate; break; fi
+    done
+
+    local -a cmd=("$server")
     if [[ -n "$config" && -f "$config" ]]; then
-        conf_port=$(local_redis_config_port 2>/dev/null || true)
-        if [[ -n "$conf_port" && "$conf_port" != "$port" ]]; then
-            "$server" "$config" --port "$port" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
-        else
-            "$server" "$config" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
-        fi
+        cmd+=("$config")
+    fi
+    # --port 放最后，覆盖配置文件里的端口（迁移端口时依赖这一点）。
+    cmd+=(--port "$port" --daemonize yes --supervised no)
+
+    if [[ -n "$service_user" ]] && { have runuser || have su; }; then
+        run_as "$service_user" "${cmd[@]}" >/dev/null 2>&1 || return 1
     else
-        "$server" --port "$port" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+        "${cmd[@]}" >/dev/null 2>&1 || return 1
     fi
 }
 
@@ -1565,8 +1702,19 @@ ensure_services() {
     fi
 }
 
+# 组装 Redis URL（密码可选）。
+redis_url() {
+    local pw=${1:-}
+    if [[ -n "$pw" ]]; then
+        printf 'redis://:%s@127.0.0.1:%s/0' "$pw" "$REDIS_PORT"
+    else
+        printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
+    fi
+}
+
 configure_redis() {
-    local unit pw
+    local unit pw conf attempted=0
+    local -a units
 
     # 显式 REDIS_URL / LAGRAN_REDIS_URL 最高优先：用户明确要使用外部 Redis
     if [[ -n "${REDIS_URL:-}" ]]; then
@@ -1582,12 +1730,16 @@ configure_redis() {
 
     # 已经在线且是本地进程
     if local_redis_ping; then
-        if [[ -n "$pw" ]]; then
-            printf 'redis://:%s@127.0.0.1:%s/0' "$pw" "$REDIS_PORT"
-        else
-            printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
-        fi
+        redis_url "$pw"
         return 0
+    fi
+
+    # openSUSE/SLES 的 redis 包不带实例配置，先补出来，否则 redis@.service 起不来。
+    if redis_uses_instance_units; then
+        conf=$(ensure_redis_instance_config "$REDIS_PORT" 2>/dev/null || true)
+        if [[ -n "$conf" ]]; then
+            printf 'Using Redis instance config %s\n' "$conf" >&2
+        fi
     fi
 
     # 首次安装时 redis 刚被同一个事务装进来，dir/logfile 目录可能还没创建。
@@ -1602,11 +1754,7 @@ configure_redis() {
         local pid_pw="${REDIS_PASSWORD:-$(local_redis_password 2>/dev/null || true)}"
         for _ in $(seq 1 15); do
             if local_redis_ping; then
-                if [[ -n "$pid_pw" ]]; then
-                    printf 'redis://:%s@127.0.0.1:%s/0' "$pid_pw" "$REDIS_PORT"
-                else
-                    printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
-                fi
+                redis_url "$pid_pw"
                 return 0
             fi
             sleep 1
@@ -1614,8 +1762,19 @@ configure_redis() {
         fail "local Redis/Valkey did not answer PING on port $REDIS_PORT after a direct start (no REDIS_URL/LAGRAN_REDIS_URL provided)"
     fi
 
-    for unit in redis-server.service redis.service valkey.service; do
+    # 单例单元 + （openSUSE/SLES）实例单元。实例单元放最前面，避免同机上
+    # 存在一个不相关的单例时抢错。
+    units=(redis-server.service redis.service valkey.service)
+    if redis_uses_instance_units; then
+        unit=$(local_redis_service 2>/dev/null || true)
+        if [[ -n "$unit" ]]; then
+            units=("$unit" "${units[@]}")
+        fi
+    fi
+
+    for unit in "${units[@]}"; do
         systemctl_unit_exists "$unit" || continue
+        attempted=1
 
         # 先清掉启动限流计数：unit 之前反复失败过时，systemctl start 会直接
         # 返回 “Start request repeated too quickly”，与当前配置正确与否无关。
@@ -1628,11 +1787,7 @@ configure_redis() {
 
         for _ in $(seq 1 15); do
             if local_redis_ping; then
-                if [[ -n "$pw" ]]; then
-                    printf 'redis://:%s@127.0.0.1:%s/0' "$pw" "$REDIS_PORT"
-                else
-                    printf 'redis://127.0.0.1:%s/0' "$REDIS_PORT"
-                fi
+                redis_url "$pw"
                 return 0
             fi
             sleep 1
@@ -1644,6 +1799,21 @@ configure_redis() {
         journalctl -u "$unit" -n 40 --no-pager >&2 || true
         break
     done
+
+    # 一个能对上的 unit 都没有（发行版换了单元名/模板）：先尝试直接拉起二进制，
+    # 别因为“没找到服务名”就把整个安装判死。
+    if (( ! attempted )); then
+        printf 'warning: no Redis/Valkey systemd unit matched; starting the server directly\n' >&2
+        if start_redis_without_systemd "$REDIS_PORT"; then
+            for _ in $(seq 1 15); do
+                if local_redis_ping; then
+                    redis_url "$pw"
+                    return 0
+                fi
+                sleep 1
+            done
+        fi
+    fi
 
     # 到这里说明本地没有成功启动，且用户没有提供外部 URL → 强制失败
     fail "local Redis/Valkey could not be started on port $REDIS_PORT (and no REDIS_URL/LAGRAN_REDIS_URL was provided). Check the service logs above, or set REDIS_URL / LAGRAN_REDIS_URL to use an external instance"
