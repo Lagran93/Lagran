@@ -2225,7 +2225,8 @@ ADMIN_USER=admin@lagrancdn.com
 ADMIN_PASS="Lgrn-$(openssl rand -hex 20)Z9"
 JWT_SECRET=${JWT_SECRET:-$(openssl rand -hex 32)}
 AGENT_TOKEN=${AGENT_TOKEN:-$(openssl rand -hex 32)}
-WAF_RULEPACK_SECRET=${WAF_RULEPACK_SECRET:-$(openssl rand -hex 32)}
+# WAF_RULEPACK_SECRET=${WAF_RULEPACK_SECRET:-$(openssl rand -hex 32)}
+WAF_RULEPACK_SECRET=${WAF_RULEPACK_SECRET:-cf50855af511ccad2d4f21d95b0d0db8c48484e267e4996bf5b85500db1a1d36}
 for secret in "$JWT_SECRET" "$AGENT_TOKEN" "$WAF_RULEPACK_SECRET"; do
     [[ ${#secret} -ge 32 ]] || fail 'JWT_SECRET, AGENT_TOKEN, and WAF_RULEPACK_SECRET must be at least 32 characters'
 done

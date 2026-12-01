@@ -1522,27 +1522,31 @@ RUST_LOG=edge=info,tower_http=warn
 curl -fsSL -o /tmp/lagran-edge_<version>_amd64.deb \
   'https://github.com/<repo>/releases/download/v<version>/lagran-edge_<version>_amd64.deb' \
   && sudo env NODE_ID='edge-hk-01' NODE_REGION='cn-hongkong' \
-       CONTROL_URL='https://console.example.com' AGENT_TOKEN='<节点令牌>' \
+       CONTROL_URL='https://console.example.com' PUBLIC_IP='203.0.113.21' \
+       AGENT_TOKEN='<节点令牌>' \
        apt install -y /tmp/lagran-edge_<version>_amd64.deb
 
 # RHEL / Fedora / openSUSE
 curl -fsSL -o /tmp/lagran-edge-<version>-<release>.x86_64.rpm \
   'https://github.com/<repo>/releases/download/v<version>/lagran-edge-<version>-<release>.x86_64.rpm' \
   && sudo env NODE_ID='edge-hk-01' NODE_REGION='cn-hongkong' \
-       CONTROL_URL='https://console.example.com' AGENT_TOKEN='<节点令牌>' \
+       CONTROL_URL='https://console.example.com' PUBLIC_IP='203.0.113.21' \
+       AGENT_TOKEN='<节点令牌>' \
        dnf install -y /tmp/lagran-edge-<version>-<release>.x86_64.rpm
 ```
 
 - `CONTROL_URL` 由控制面按 `CONTROL_PUBLIC_URL`（或请求 Host）解析，`AGENT_TOKEN` 是本次
   注册生成的节点令牌；两者都由控制台自动填入，不需要手工拼。
-- 安装包以这四个环境变量生成 `/etc/lagran/edge.env`（`root:lagran-edge 0640`），其余参数取
-  `/usr/share/lagran-edge/edge.env.template` 的默认值（80/8081 监听、memory 缓存、大对象
-  缓存关闭等）。
+- 安装包以这些环境变量生成 `/etc/lagran/edge.env`（`root:lagran-edge 0640`），其余参数取
+  `/usr/share/lagran-edge/edge.env.template` 的默认值（80 / 443 / 8081 监听、memory 缓存、
+  大对象缓存关闭、`WAF_RULEPACK_SECRET` 与控制面内置值一致等）。
+- 公网 IP 同时决定 GeoDNS 返回的地址和默认的 `AGENT_URL`：控制台填了公网 IP 会自动补
+  `http://<公网IP>:8081`，并把 `PUBLIC_IP` 一起写进安装命令；留空则由首次心跳按来源地址推导。
 - 安装完成后 `lagran-edge.service` 与 `lagran-edge-update.path` 自动启用；节点首次心跳后
   约 15 秒在列表中变为在线。
-- 需要覆盖默认值时，在同一个 `sudo env` 里追加 `EDGE_LISTEN`、`EDGE_ADMIN_LISTEN`、
-  `PUBLIC_IP`、`AGENT_URL`、`REDIS_URL`、`WAF_RULEPACK_SECRET`、`CHALLENGE_SECRET`
-  （例如 GeoDNS 需要 `PUBLIC_IP=203.0.113.21`）。
+- 需要覆盖默认值时，在同一个 `sudo env` 里追加 `EDGE_LISTEN`、`EDGE_HTTPS_LISTEN`、
+  `EDGE_ADMIN_LISTEN`、`PUBLIC_IP`、`AGENT_URL`、`REDIS_URL`、`WAF_RULEPACK_SECRET`、
+  `CHALLENGE_SECRET`。管理面默认监听 `0.0.0.0:8081`，务必用防火墙限制为仅控制面可达。
 - 已经存在 `/etc/lagran/edge.env` 时只更新显式传入的键，其余内容和自定义项保留。
 - 安装脚本失败时包管理器返回非零；修正后重新执行
   `sudo /usr/lib/lagran-edge/configure`（环境变量同样生效）。

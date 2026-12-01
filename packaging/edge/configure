@@ -144,6 +144,7 @@ AGENT_TOKEN=${AGENT_TOKEN:-}
 
 # 可选覆盖；不传就用模板默认值。
 EDGE_LISTEN=${EDGE_LISTEN:-}
+EDGE_HTTPS_LISTEN=${EDGE_HTTPS_LISTEN:-}
 EDGE_ADMIN_LISTEN=${EDGE_ADMIN_LISTEN:-}
 AGENT_URL=${AGENT_URL:-}
 PUBLIC_IP=${PUBLIC_IP:-}
@@ -195,11 +196,20 @@ validate_inputs() {
     if [[ -n "$EDGE_LISTEN" ]] && ! valid_listen "$EDGE_LISTEN"; then
         die "invalid EDGE_LISTEN '$EDGE_LISTEN' (expected host:port)"
     fi
+    if [[ -n "$EDGE_HTTPS_LISTEN" ]] && ! valid_listen "$EDGE_HTTPS_LISTEN"; then
+        die "invalid EDGE_HTTPS_LISTEN '$EDGE_HTTPS_LISTEN' (expected host:port)"
+    fi
     if [[ -n "$EDGE_ADMIN_LISTEN" ]] && ! valid_listen "$EDGE_ADMIN_LISTEN"; then
         die "invalid EDGE_ADMIN_LISTEN '$EDGE_ADMIN_LISTEN' (expected host:port)"
     fi
-    if [[ "${EDGE_LISTEN:-0.0.0.0:80}" == "${EDGE_ADMIN_LISTEN:-127.0.0.1:8081}" ]]; then
+    local listen_http=${EDGE_LISTEN:-0.0.0.0:80}
+    local listen_https=${EDGE_HTTPS_LISTEN:-0.0.0.0:443}
+    local listen_admin=${EDGE_ADMIN_LISTEN:-0.0.0.0:8081}
+    if [[ "$listen_http" == "$listen_admin" ]]; then
         die 'EDGE_ADMIN_LISTEN must differ from EDGE_LISTEN'
+    fi
+    if [[ "$listen_https" == "$listen_http" || "$listen_https" == "$listen_admin" ]]; then
+        die 'EDGE_HTTPS_LISTEN must differ from EDGE_LISTEN and EDGE_ADMIN_LISTEN'
     fi
 }
 
@@ -207,14 +217,15 @@ validate_inputs() {
 env_value() {
     case "$1" in
         EDGE_LISTEN)         printf '%s' "${EDGE_LISTEN:-0.0.0.0:80}" ;;
-        EDGE_ADMIN_LISTEN)   printf '%s' "${EDGE_ADMIN_LISTEN:-127.0.0.1:8081}" ;;
+        EDGE_HTTPS_LISTEN)   printf '%s' "${EDGE_HTTPS_LISTEN:-0.0.0.0:443}" ;;
+        EDGE_ADMIN_LISTEN)   printf '%s' "${EDGE_ADMIN_LISTEN:-0.0.0.0:8081}" ;;
         NODE_ID)             printf '%s' "$NODE_ID" ;;
         NODE_REGION)         printf '%s' "${NODE_REGION:-local}" ;;
         PUBLIC_IP)           printf '%s' "$PUBLIC_IP" ;;
         CONTROL_URL)         printf '%s' "${CONTROL_URL:-http://127.0.0.1:8080}" ;;
         AGENT_URL)           resolve_agent_url ;;
         AGENT_TOKEN)         printf '%s' "$AGENT_TOKEN" ;;
-        WAF_RULEPACK_SECRET) printf '%s' "$WAF_RULEPACK_SECRET" ;;
+        WAF_RULEPACK_SECRET) printf '%s' "${WAF_RULEPACK_SECRET:-cf50855af511ccad2d4f21d95b0d0db8c48484e267e4996bf5b85500db1a1d36}" ;;
         CHALLENGE_SECRET)    printf '%s' "$CHALLENGE_SECRET" ;;
         REDIS_URL)           printf '%s' "$REDIS_URL" ;;
         *)                   return 1 ;;
@@ -228,7 +239,7 @@ resolve_agent_url() {
         printf '%s' "$AGENT_URL"
         return 0
     fi
-    local listen=${EDGE_ADMIN_LISTEN:-127.0.0.1:8081}
+    local listen=${EDGE_ADMIN_LISTEN:-0.0.0.0:8081}
     case "$listen" in
         *:*) printf 'http://127.0.0.1:%s' "${listen##*:}" ;;
         *)   printf 'http://127.0.0.1:8081' ;;
@@ -258,7 +269,7 @@ rewrite_managed_keys() {
         if [[ "$line" =~ ^([A-Z][A-Z0-9_]*)= ]]; then
             key=${BASH_REMATCH[1]}
             case "$key" in
-                EDGE_LISTEN|EDGE_ADMIN_LISTEN|NODE_ID|NODE_REGION|PUBLIC_IP|CONTROL_URL|AGENT_URL|AGENT_TOKEN|WAF_RULEPACK_SECRET|CHALLENGE_SECRET|REDIS_URL)
+                EDGE_LISTEN|EDGE_HTTPS_LISTEN|EDGE_ADMIN_LISTEN|NODE_ID|NODE_REGION|PUBLIC_IP|CONTROL_URL|AGENT_URL|AGENT_TOKEN|WAF_RULEPACK_SECRET|CHALLENGE_SECRET|REDIS_URL)
                     if [[ -n "${!key:-}" ]]; then
                         printf '%s=%s\n' "$key" "${!key}" >> "$tmp"
                         seen="$seen$key "
@@ -269,8 +280,8 @@ rewrite_managed_keys() {
         fi
         printf '%s\n' "$line" >> "$tmp"
     done < "$CONF_FILE"
-    for key in EDGE_LISTEN EDGE_ADMIN_LISTEN NODE_ID NODE_REGION PUBLIC_IP CONTROL_URL \
-        AGENT_URL AGENT_TOKEN WAF_RULEPACK_SECRET CHALLENGE_SECRET REDIS_URL; do
+    for key in EDGE_LISTEN EDGE_HTTPS_LISTEN EDGE_ADMIN_LISTEN NODE_ID NODE_REGION PUBLIC_IP \
+        CONTROL_URL AGENT_URL AGENT_TOKEN WAF_RULEPACK_SECRET CHALLENGE_SECRET REDIS_URL; do
         if [[ -n "${!key:-}" && "$seen" != *" $key "* ]]; then
             printf '%s=%s\n' "$key" "${!key}" >> "$tmp"
         fi
@@ -395,11 +406,15 @@ summary() {
 # EDGE_ADMIN_LISTEN 与 EDGE_LISTEN 相同会被边缘进程拒绝启动；配置文件写完后
 # 用最终生效的值再校验一次（只覆盖其中一个时 validate_inputs 看不到）。
 assert_listen_differ() {
-    local listen admin
+    local listen https admin
     listen=$(sed -n 's/^EDGE_LISTEN=//p' "$CONF_FILE" | tail -n 1)
+    https=$(sed -n 's/^EDGE_HTTPS_LISTEN=//p' "$CONF_FILE" | tail -n 1)
     admin=$(sed -n 's/^EDGE_ADMIN_LISTEN=//p' "$CONF_FILE" | tail -n 1)
     if [[ -n "$admin" && "$listen" == "$admin" ]]; then
         die "EDGE_ADMIN_LISTEN must differ from EDGE_LISTEN (both are $listen); give EDGE_ADMIN_LISTEN another port"
+    fi
+    if [[ -n "$https" && ( "$https" == "$listen" || "$https" == "$admin" ) ]]; then
+        die "EDGE_HTTPS_LISTEN must differ from EDGE_LISTEN/EDGE_ADMIN_LISTEN ($https)"
     fi
 }
 

@@ -212,6 +212,24 @@ function weightOr(value: unknown): number {
   if (!Number.isFinite(n)) return 100
   return Math.min(1000, Math.max(0, Math.round(n)))
 }
+
+/** 上一次按公网 IP 自动生成的 Agent 地址；只有它或空值才允许被覆盖。 */
+const autoAgentUrl = ref('')
+
+// 填了公网 IP 就自动补 Agent 地址（http://<IP>:8081）。手改过就不再生效，
+// 清空公网 IP 时也只回滚仍停留在自动值的输入框。
+watch(
+  () => form.value.public_ip,
+  (raw) => {
+    const ip = raw.trim()
+    const host = ip && ip.includes(':') && !ip.startsWith('[') ? `[${ip}]` : ip
+    const next = ip ? `http://${host}:8081` : ''
+    if (!form.value.agent_url || form.value.agent_url === autoAgentUrl.value) {
+      form.value.agent_url = next
+      autoAgentUrl.value = next
+    }
+  },
+)
 const creating = ref(false)
 const error = ref('')
 const created = ref<CreatedNode | null>(null)
@@ -272,6 +290,7 @@ function reset() {
   created.value = null
   liveNode.value = null
   error.value = ''
+  autoAgentUrl.value = ''
   form.value = {
     name: '',
     region: '',
