@@ -249,9 +249,15 @@ async fn firing_alert_events_are_unique_without_a_rule() {
     db.pool.execute(insert).await.expect("first insert");
 
     let second = sqlx::query(insert).execute(&db.pool).await;
-    assert!(
-        second.is_err(),
-        "a duplicate firing event with a NULL rule_id must be rejected"
+    let err = second.expect_err("a duplicate firing event with a NULL rule_id must be rejected");
+    // The server logs this rejection as an ERROR; that is the expected outcome of
+    // this negative test, not a failure. Assert the exact SQLSTATE so a syntax or
+    // connectivity error cannot make the test pass for the wrong reason.
+    let db_err = err.as_database_error().expect("must be a database error");
+    assert_eq!(
+        db_err.code().as_deref(),
+        Some("23505"),
+        "expected a unique violation, got {db_err}"
     );
 
     // Resolving the first frees the slot for a new firing event.
