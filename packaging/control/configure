@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# 这个脚本大量使用 bash 专有语法（[[ ]]、数组、进程替换）。Alpine 等镜像的
+# /bin/sh 是 busybox ash，被当成 sh 执行时会一路报语法错误，很难看出真正原因。
+if [[ -z "${BASH_VERSION:-}" ]]; then
+    printf 'lagran-control package: this installer requires bash (BASH_VERSION is unset)\n' >&2
+    printf '  On Alpine: apk add bash; then re-run with bash\n' >&2
+    exit 1
+fi
+
 CONF_DIR=/etc/lagran
 CONF_FILE="$CONF_DIR/control.env"
 TEMPLATE=/usr/share/lagran-control/control.env.template
@@ -66,6 +74,49 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # awk：每个发行版都装了某种实现，但名字不一定是 awk。之前直接调用 awk 在
 # 精简镜像里会因为缺 gawk 而整段配置写入失败。
+# 把“组件名”翻译成各发行版真正的包名。
+#
+# 同一个东西在不同发行版里包名不同：写死一个名字会让提示在别的系统上直接
+# 不可用（例如 Debian 有 passwd，RHEL 只有 shadow-utils）。
+pkg_name_for() {
+    local component=$1
+    [[ -n "$PKG_MANAGER" ]] || detect_pkg_manager || { printf '%s' "$component"; return 0; }
+    case "$PKG_MANAGER:$component" in
+        apt-get:shadow)                         printf 'passwd' ;;
+        dnf:shadow|yum:shadow|zypper:shadow)    printf 'shadow-utils' ;;
+        apk:shadow)                             printf 'shadow' ;;
+        apt-get:iproute2)                       printf 'iproute2' ;;
+        dnf:iproute2|yum:iproute2)              printf 'iproute' ;;
+        zypper:iproute2|apk:iproute2)           printf 'iproute2' ;;
+        apt-get:redis-client)                   printf 'redis-tools' ;;
+        dnf:redis-client|yum:redis-client)      printf 'redis' ;;
+        zypper:redis-client|apk:redis-client)   printf 'redis' ;;
+        *)                                      printf '%s' "$component" ;;
+    esac
+}
+
+# 按组件名给出可执行的安装提示。
+pkg_install_hint_for() {
+    local component=$1 pkg
+    pkg=$(pkg_name_for "$component")
+    # shellcheck disable=SC2086
+    pkg_install_hint $pkg
+}
+
+# 必需命令缺失时给出对应发行版的安装命令，而不是干巴巴的报错。
+require_command() {
+    local cmd=$1 component=${2:-}
+    have "$cmd" && return 0
+    local hint
+    if [[ -n "$component" ]]; then
+        hint=$(pkg_install_hint_for "$component")
+    else
+        hint="install $cmd"
+    fi
+    printf 'lagran-control package: required command %s is not available; %s\n' "$cmd" "$hint" >&2
+    exit 1
+}
+
 AWK_BIN=""
 awk_bin() {
     if [[ -n "$AWK_BIN" ]]; then printf '%s' "$AWK_BIN"; return 0; fi
@@ -129,7 +180,6 @@ warn_no_systemd() {
     } >&2
 }
 
-
 # 供 configure 自己调用：systemd 不可用时不让脚本因为 unit 操作而失败。
 systemctl_do() {
     local action=$1; shift
@@ -138,6 +188,39 @@ systemctl_do() {
         return $?
     fi
     return 0
+}
+
+# 以指定用户身份执行命令。
+#
+# 不是所有发行版都有 runuser（Debian 有，Alpine/busybox 只有 su），
+# 这里统一封装，并在两者都缺失时给出明确的安装提示。
+RUNUSER_KIND=""
+run_as() {
+    local user=$1; shift
+    if [[ -z "$RUNUSER_KIND" ]]; then
+        if have runuser; then
+            RUNUSER_KIND=runuser
+        elif have su; then
+            RUNUSER_KIND=su
+        else
+            printf 'lagran-control package: no way to run commands as user %s (need runuser or su); %s\n' \
+                "$user" "$(pkg_install_hint_for util-linux)" >&2
+            exit 1
+        fi
+    fi
+    case "$RUNUSER_KIND" in
+        runuser) runuser -u "$user" -- "$@" ;;
+        su)
+            local cmd
+            cmd=$(printf '%q ' "$@")
+            su -s /bin/sh -c "$cmd" "$user"
+            ;;
+    esac
+}
+
+# OpenRC（Alpine / Gentoo）作为 systemd 之外的服务管理器。
+openrc_running() {
+    have rc-service && have rc-update && { [[ -d /run/openrc ]] || [[ -x /sbin/openrc ]]; }
 }
 
 # ---- Redis / Valkey 客户端兼容 ----
@@ -250,10 +333,30 @@ systemctl_unit_exists() {
     return 1
 }
 
+# 端口是否有进程在监听。
+#
+# 依次尝试 ss / netstat / lsof / /proc，任一可用即可。精简镜像常常只装了其中
+# 一个（Alpine 默认没有 ss），只认 ss 会让检测直接失效。
 port_listener() {
     local port=$1
-    command -v ss >/dev/null 2>&1 || return 1
-    ss -H -ltn "sport = :$port" 2>/dev/null | grep -q .
+    if have ss; then
+        ss -H -ltn "sport = :$port" 2>/dev/null | grep -q .
+        return $?
+    fi
+    if have netstat; then
+        netstat -ltn 2>/dev/null | awk -v p=":$port" '$4 ~ p"$" {found=1} END{exit !found}'
+        return $?
+    fi
+    if have lsof; then
+        lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
+        return $?
+    fi
+    local hex awk_real
+    awk_real=$(awk_bin) || return 1
+    hex=$(printf '%04X' "$port")
+    # shellcheck disable=SC2086
+    $awk_real -v h=":$hex" '$4 == "0A" && $2 ~ h"$" {found=1} END{exit !found}' \
+        /proc/net/tcp /proc/net/tcp6 2>/dev/null
 }
 
 show_port_diagnostics() {
@@ -452,6 +555,11 @@ local_redis_service() {
             systemctl_unit_exists "$unit" && { printf '%s' "$unit"; return 0; }
         done
     fi
+    # 没有 systemd 时用服务名本身（OpenRC 的 rc-service 直接吃这个名字）。
+    if ! systemd_running; then
+        printf 'redis'
+        return 0
+    fi
     return 1
 }
 
@@ -564,6 +672,59 @@ redis_log_file() {
     printf '%s' "$line"
 }
 
+start_redis_without_systemd() {
+    local config conf_port server
+    config=$(local_redis_config_file 2>/dev/null || true)
+    server=$(redis_server_bin) || {
+        printf 'Neither redis-server nor valkey-server is runnable; %s\n' \
+            "$(pkg_install_hint_for redis)" >&2
+        return 1
+    }
+    if port_listener "$REDIS_PORT" && ! port_served_by_local_redis "$REDIS_PORT"; then
+        printf 'warning: Redis port %s is held by a non-local process; refusing to start a conflicting local Redis\n' \
+            "$REDIS_PORT" >&2
+        return 1
+    fi
+    if [[ -n "$config" && -f "$config" ]]; then
+        conf_port=$(local_redis_config_port 2>/dev/null || true)
+        if [[ -n "$conf_port" && "$conf_port" != "$REDIS_PORT" ]]; then
+            "$server" "$config" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+        else
+            "$server" "$config" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+        fi
+    else
+        "$server" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
+    fi
+}
+
+# 启停 Redis 服务：systemd 用 systemctl，OpenRC 用 rc-service，都没有就直接起进程。
+stop_redis_service() {
+    local unit=$1
+    if systemd_running; then
+        "$SYSTEMCTL" stop "$unit" >/dev/null 2>&1
+        return $?
+    fi
+    if openrc_running; then
+        rc-service "${unit%.service}" stop >/dev/null 2>&1
+        return $?
+    fi
+    pkill -f "$(basename "$(redis_server_bin 2>/dev/null || echo redis-server)")" >/dev/null 2>&1 || true
+    return 0
+}
+
+start_redis_service() {
+    local unit=$1
+    if systemd_running; then
+        "$SYSTEMCTL" start "$unit" >/dev/null 2>&1
+        return $?
+    fi
+    if openrc_running; then
+        rc-service "${unit%.service}" start >/dev/null 2>&1
+        return $?
+    fi
+    start_redis_without_systemd
+}
+
 # 回滚到迁移前的端口。
 #
 # 关键：迁移的起因就是“旧端口被别的进程占用”。如果这个占用依然存在，
@@ -634,8 +795,9 @@ migrate_local_redis_port() {
         # WSL/容器里没有 systemd：直接把该配置对应的 redis 进程停掉，否则端口
         # 迁移根本没有意义（老进程仍占着旧端口）。
         warn_no_systemd
-        printf 'Stopping any running Redis/Valkey process before changing %s\n' "$conf" >&2
-        pkill -f "$(basename "$(redis_server_bin 2>/dev/null || echo redis-server)")" >/dev/null 2>&1 || true
+        printf 'Stopping %s before changing %s\n' "$unit" "$conf" >&2
+        # OpenRC 环境下用 rc-service；没有服务管理器就直接按进程名结束。
+        stop_redis_service "$unit" >/dev/null 2>&1 || true
         sleep 1
     fi
 
@@ -719,12 +881,12 @@ migrate_local_redis_port() {
             printf 'Started %s after clearing its start-limit counter\n' "$unit" >&2
         fi
     else
-        # 无 systemd：直接按新配置拉起 redis-server/valkey-server。
-        start_redis_without_systemd || {
+        # 无 systemd：优先用 OpenRC 等本地服务管理器，否则直接拉起进程。
+        if ! start_redis_service "$unit"; then
             printf 'Failed to start Redis/Valkey directly after changing it to port %s\n' "$to_port" >&2
             rollback_redis_config "$conf" "$unit" "$from_port" "$have_systemd" || true
             return 1
-        }
+        fi
     fi
 
     local password=${REDIS_PASSWORD:-$(local_redis_password 2>/dev/null || true)}
@@ -950,7 +1112,7 @@ prepare_redhat_postgresql() {
                 printf 'postgresql-setup could not initialise the cluster; falling back to initdb directly\n' >&2
                 chown postgres:postgres "$data" 2>/dev/null || true
                 chmod 0700 "$data" 2>/dev/null || true
-                if ! runuser -u postgres -- initdb -D "$data" \
+                if ! run_as postgres initdb -D "$data" \
                         --auth-local=peer --auth-host=scram-sha-256 >/dev/null 2>&1; then
                     local initlog=/var/lib/pgsql/initdb_postgresql.log
                     printf 'lagran-control package: initdb failed for %s\n' "$data" >&2
@@ -993,7 +1155,7 @@ start_postgresql_without_systemd() {
             fi
             rm -f "$pidfile"
         fi
-        if ! runuser -u postgres -- pg_ctl -D "$data" \
+        if ! run_as postgres pg_ctl -D "$data" \
             -o "-p $PG_PORT" -l "$log" -w start; then
             printf 'PostgreSQL direct startup failed; log %s follows:\n' "$log" >&2
             if [[ -r "$log" ]]; then
@@ -1047,7 +1209,7 @@ ensure_services() {
         "$SYSTEMCTL" start postgresql.service >/dev/null 2>&1 || true
 
         for _ in $(seq 1 15); do
-            if runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
+            if run_as postgres psql -p "$PG_PORT" -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
                 ready=1
                 break
             fi
@@ -1061,7 +1223,7 @@ ensure_services() {
     if (( ! ready )); then
         start_postgresql_without_systemd || true
         for _ in $(seq 1 45); do
-            if runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
+            if run_as postgres psql -p "$PG_PORT" -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
                 ready=1
                 break
             fi
@@ -1071,31 +1233,6 @@ ensure_services() {
     if (( ! ready )); then
         actionable_postgresql_diagnostics
         fail "PostgreSQL did not become ready on port $PG_PORT; resolve the logged cause, then rerun package configuration"
-    fi
-}
-
-start_redis_without_systemd() {
-    local config conf_port server
-    config=$(local_redis_config_file 2>/dev/null || true)
-    server=$(redis_server_bin) || {
-        printf 'Neither redis-server nor valkey-server is runnable; %s\n' \
-            "$(pkg_install_hint redis-server)" >&2
-        return 1
-    }
-    if port_listener "$REDIS_PORT" && ! port_served_by_local_redis "$REDIS_PORT"; then
-        printf 'warning: Redis port %s is held by a non-local process; refusing to start a conflicting local Redis\n' \
-            "$REDIS_PORT" >&2
-        return 1
-    fi
-    if [[ -n "$config" && -f "$config" ]]; then
-        conf_port=$(local_redis_config_port 2>/dev/null || true)
-        if [[ -n "$conf_port" && "$conf_port" != "$REDIS_PORT" ]]; then
-            "$server" "$config" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
-        else
-            "$server" "$config" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
-        fi
-    else
-        "$server" --port "$REDIS_PORT" --daemonize yes --supervised no >/dev/null 2>&1 || return 1
     fi
 }
 
@@ -1185,20 +1322,20 @@ configure_redis() {
 
 create_local_database() {
     local db_password=$1 hba tmp hba_rule
-    if runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc "SELECT 1 FROM pg_roles WHERE rolname='lagran'" | grep -q 1; then
-        runuser -u postgres -- env PGOPTIONS='-c password_encryption=scram-sha-256' \
+    if run_as postgres psql -p "$PG_PORT" -d postgres -Atqc "SELECT 1 FROM pg_roles WHERE rolname='lagran'" | grep -q 1; then
+        run_as postgres env PGOPTIONS='-c password_encryption=scram-sha-256' \
             psql -p "$PG_PORT" -v ON_ERROR_STOP=1 -d postgres \
             -c "ALTER ROLE lagran WITH LOGIN PASSWORD '$db_password' VALID UNTIL 'infinity'" >/dev/null
     else
-        runuser -u postgres -- env PGOPTIONS='-c password_encryption=scram-sha-256' \
+        run_as postgres env PGOPTIONS='-c password_encryption=scram-sha-256' \
             psql -p "$PG_PORT" -v ON_ERROR_STOP=1 -d postgres \
             -c "CREATE ROLE lagran LOGIN PASSWORD '$db_password' VALID UNTIL 'infinity'" >/dev/null
     fi
-    if ! runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname='lagran'" | grep -q 1; then
-        runuser -u postgres -- createdb -p "$PG_PORT" -O lagran lagran
+    if ! run_as postgres psql -p "$PG_PORT" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname='lagran'" | grep -q 1; then
+        run_as postgres createdb -p "$PG_PORT" -O lagran lagran
     fi
 
-    hba=$(runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SHOW hba_file')
+    hba=$(run_as postgres psql -p "$PG_PORT" -d postgres -Atqc 'SHOW hba_file')
     [[ -f "$hba" ]] || fail "PostgreSQL HBA file not found: $hba"
 
     hba_rule='host lagran lagran 127.0.0.1/32 scram-sha-256'
@@ -1223,7 +1360,7 @@ create_local_database() {
             "$SYSTEMCTL" restart postgresql.service \
                 || fail 'failed to restart PostgreSQL after updating pg_hba.conf; check journalctl -u postgresql'
         else
-            runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SELECT pg_reload_conf()' >/dev/null 2>&1 \
+            run_as postgres psql -p "$PG_PORT" -d postgres -Atqc 'SELECT pg_reload_conf()' >/dev/null 2>&1 \
                 || fail 'failed to reload PostgreSQL after updating pg_hba.conf; check /var/lib/pgsql/lagran-postgresql.log'
             sleep 1
         fi
@@ -1248,29 +1385,29 @@ create_local_database() {
 ensure_gen_random_uuid() {
     local db_password=$1 version_num has_func
 
-    version_num=$(runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc \
+    version_num=$(run_as postgres psql -p "$PG_PORT" -d postgres -Atqc \
         "SELECT current_setting('server_version_num')::int" 2>/dev/null || true)
     [[ "$version_num" =~ ^[0-9]+$ ]] || return 0
 
     # 13+ 内置，无需处理。
     (( version_num >= 130000 )) && return 0
 
-    has_func=$(runuser -u postgres -- psql -p "$PG_PORT" -d lagran -Atqc \
+    has_func=$(run_as postgres psql -p "$PG_PORT" -d lagran -Atqc \
         "SELECT count(*) FROM pg_proc WHERE proname = 'gen_random_uuid'" 2>/dev/null || echo 0)
     [[ "$has_func" == "0" ]] || return 0
 
     printf 'PostgreSQL %s (< 13) has no built-in gen_random_uuid(); enabling the pgcrypto extension\n' \
-        "$(runuser -u postgres -- psql -p "$PG_PORT" -d postgres -Atqc 'SHOW server_version' 2>/dev/null || echo '<13')" >&2
+        "$(run_as postgres psql -p "$PG_PORT" -d postgres -Atqc 'SHOW server_version' 2>/dev/null || echo '<13')" >&2
 
-    if ! runuser -u postgres -- psql -p "$PG_PORT" -d lagran -v ON_ERROR_STOP=1 \
+    if ! run_as postgres psql -p "$PG_PORT" -d lagran -v ON_ERROR_STOP=1 \
         -c 'CREATE EXTENSION IF NOT EXISTS pgcrypto' >/dev/null 2>&1; then
         # pgcrypto.control 不存在 = contrib 没装。
         local hint
-        hint=$(pkg_install_hint postgresql-contrib)
+        hint=$(pkg_install_hint_for postgresql-contrib)
         fail "PostgreSQL < 13 needs the pgcrypto extension for gen_random_uuid(), but it is not available. Install it: ${hint}; then re-run /usr/lib/lagran-control/configure"
     fi
 
-    if ! runuser -u postgres -- psql -p "$PG_PORT" -d lagran -Atqc 'SELECT gen_random_uuid()' >/dev/null 2>&1; then
+    if ! run_as postgres psql -p "$PG_PORT" -d lagran -Atqc 'SELECT gen_random_uuid()' >/dev/null 2>&1; then
         fail 'pgcrypto was created but gen_random_uuid() is still unavailable; check the PostgreSQL logs'
     fi
 }
@@ -1398,7 +1535,7 @@ start_control_direct() {
     # 环境变量来自 control.env，和 systemd 的 EnvironmentFile 等价。
     # 用后台子 shell 起进程；PID 在下面单独解析，不能用 $!（见 control_real_pid）。
     ( set -a; . "$CONF_FILE"; set +a
-      exec runuser -u lagran-control -- /usr/bin/lagran-control serve \
+      exec run_as lagran-control /usr/bin/lagran-control serve \
           >>"$logdir/lagran-control.log" 2>&1 ) &
     local wrapper=$!
     # 等服务真正起来后再记录真实 PID。
@@ -1467,6 +1604,14 @@ service_close_bootstrap() {
     write_config "$FINAL_BIND" false true
     service_restart_control
 }
+
+# 依赖前置检查：缺什么直接给出对应发行版的安装命令，别等到中途才失败。
+require_command install coreutils
+require_command getent libc-utils
+require_command groupadd shadow
+require_command useradd shadow
+require_command mktemp coreutils
+require_command awk coreutils
 
 ensure_accounts
 
@@ -1567,7 +1712,16 @@ if (( ready )); then
             -H 'Content-Type: application/json' --data-binary "$payload" "http://127.0.0.1:$PORT/api/v1/auth/login" || true)
         response=$(cat "$response_file")
         if [[ "$code" != 200 && "$code" != 201 ]]; then
-            printf 'lagran-control package: warning: admin %s already exists but login failed (HTTP %s); existing admin credentials are retained. Reset the admin password in the database if needed.\n' "$ADMIN_EMAIL" "$code" >&2
+            # 重装/升级时数据库里已经有 admin 账号，但密码与本次生成的随机值
+            # 不同（这是正常情况——密码只在那次安装时显示过一次）。这不是错误：
+            # 服务已经正常起来，账号也存在。若在这里 fail，dpkg 会把包装成
+            # iF（配置失败），后续每次 apt install 都重复报错，而实际上系统是
+            # 可用的。
+            printf 'lagran-control package: admin %s already exists; keeping the existing credentials.\n' \
+                "$ADMIN_EMAIL" >&2
+            printf '  (login with the generated password returned HTTP %s; reset it in the database if you no longer have it)\n' \
+                "$code" >&2
+            admin_created=1
         fi
     fi
     rm -f "$response_file"
