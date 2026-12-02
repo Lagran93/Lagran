@@ -93,7 +93,7 @@ esac
 SSH_USER="${SSH_USER:-root}"
 SSH_PORT="${SSH_PORT:-22}"
 SSH_KEY="${SSH_KEY:-}"
-REMOTE_BIN="${REMOTE_BIN:-/opt/lagran/bin}"
+REMOTE_BIN="${REMOTE_BIN:-/usr/bin}"
 REMOTE_WEB="${REMOTE_WEB:-/opt/lagran/web}"
 WEB_USER="${WEB_USER:-caddy}"
 WEB_GROUP="${WEB_GROUP:-caddy}"
