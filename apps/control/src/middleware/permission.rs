@@ -16,7 +16,7 @@ use serde_json::json;
 /// Only these routes may bypass JWT module permissions using the edge agent
 /// token. Do not trust the header on ordinary user routes: a logged-in user
 /// could otherwise skip their group restrictions.
-fn is_agent_endpoint(method: &str, path: &str) -> bool {
+pub(crate) fn is_agent_endpoint(method: &str, path: &str) -> bool {
     match (method, path) {
         ("GET", "/api/v1/config") => true,
         ("GET", "/api/v1/schedule") => true,

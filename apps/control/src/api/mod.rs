@@ -349,24 +349,47 @@ async fn no_store_auth(request: Request<Body>, next: Next) -> Response {
     response
 }
 
+/// High-rate agent and probe routes.
+///
+/// One `info` line per request for these filled the journal and, on a
+/// single-core host, the synchronous writes pushed scheduling answers past the
+/// DNS control timeout. They stay available at `debug`; normal API calls keep
+/// their `info` line.
+fn is_quiet_request(method: &str, path: &str) -> bool {
+    matches!(path, "/health" | "/ready")
+        || crate::middleware::permission::is_agent_endpoint(method, path)
+}
+
 async fn trace_http_request(request: Request<Body>, next: Next) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let span = tracing::info_span!(
-        "http.request",
-        "otel.kind" = "server",
-        http.method = %method,
-        url.path = %path,
-        http.status_code = tracing::field::Empty
-    );
+    let quiet = is_quiet_request(method.as_str(), &path);
+    let span = if quiet {
+        tracing::debug_span!(
+            "http.request",
+            "otel.kind" = "server",
+            http.method = %method,
+            url.path = %path,
+            http.status_code = tracing::field::Empty
+        )
+    } else {
+        tracing::info_span!(
+            "http.request",
+            "otel.kind" = "server",
+            http.method = %method,
+            url.path = %path,
+            http.status_code = tracing::field::Empty
+        )
+    };
     let started = std::time::Instant::now();
     let response = next.run(request).instrument(span.clone()).await;
     span.record("http.status_code", response.status().as_u16());
-    tracing::info!(
-        parent: &span,
-        latency_ms = started.elapsed().as_millis() as u64,
-        "http request completed"
-    );
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if quiet {
+        tracing::debug!(parent: &span, latency_ms, "http request completed");
+    } else {
+        tracing::info!(parent: &span, latency_ms, "http request completed");
+    }
     response
 }
 
@@ -448,5 +471,33 @@ mod tests {
     async fn all_invalid_entries_fail_closed() {
         let allow = cors_headers(vec!["not an origin".to_string()], "https://evil.test").await;
         assert!(allow.is_none(), "must not grant any origin: {allow:?}");
+    }
+
+    #[test]
+    fn agent_and_probe_requests_are_logged_at_debug() {
+        for (method, path) in [
+            ("GET", "/api/v1/schedule"),
+            ("POST", "/api/v1/nodes/heartbeat"),
+            ("POST", "/api/v1/metrics/report"),
+            ("POST", "/api/v1/access-logs/report"),
+            ("GET", "/api/v1/config"),
+            ("GET", "/health"),
+            ("GET", "/ready"),
+        ] {
+            assert!(
+                is_quiet_request(method, path),
+                "{method} {path} must be logged at debug"
+            );
+        }
+        for (method, path) in [
+            ("GET", "/api/v1/domains"),
+            ("POST", "/api/v1/auth/login"),
+            ("GET", "/"),
+        ] {
+            assert!(
+                !is_quiet_request(method, path),
+                "{method} {path} must keep its info line"
+            );
+        }
     }
 }

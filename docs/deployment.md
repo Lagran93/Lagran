@@ -1905,7 +1905,7 @@ DNS_FALLBACK_IP=203.0.113.21
 
 DNS_WORKERS=8
 DNS_TCP=1
-DNS_CONTROL_TIMEOUT_MS=800
+DNS_CONTROL_TIMEOUT_MS=2000
 
 CONTROL_URL=http://10.0.0.10:8080
 AGENT_TOKEN=与控制面相同的全局令牌
@@ -1928,7 +1928,7 @@ RUST_LOG=lagran_dns=info
 | `DNS_TCP` | 否 | `1` | 是否启用 TCP 53（截断回退）。建议开启。 |
 | `DNS_MAX_TCP_CONNECTIONS` | 否 | `512` | TCP 最大并发连接数（每连接一个异步任务，不是 OS 线程），范围 16–65536。超出后新连接直接关闭。 |
 | `DNS_TCP_IDLE_SECS` | 否 | `5` | TCP 连接空闲超时（秒），范围 1–300。RFC 7766 要求应答后保持连接以便复用，空闲超过该值才关闭。 |
-| `DNS_CONTROL_TIMEOUT_MS` | 否 | `800` | 调控制面 `/api/v1/schedule` 的超时（毫秒）。 |
+| `DNS_CONTROL_TIMEOUT_MS` | 否 | `2000` | 调控制面 `/api/v1/schedule` 的超时（毫秒）；跨机房/公网链路建议 2000–3000。 |
 | `CONTROL_URL` | 是 | `http://127.0.0.1:8080` | 控制面地址，DNS 用它查调度。 |
 | `AGENT_TOKEN` | 生产必填 | 空 | DNS 出站令牌。DNS 不是节点，建议使用控制面全局 `AGENT_TOKEN`；用节点令牌也能通过，但删除该节点后会失效。 |
 | `RUST_LOG` | 否 | `lagran_dns=info` | 日志级别。程序会确保 `lagran_dns` 至少 info，避免共享 `.env` 的 RUST_LOG 把 DNS 日志过滤掉。 |

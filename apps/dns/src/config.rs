@@ -159,7 +159,7 @@ impl DnsConfig {
             std::env::var("DNS_CONTROL_TIMEOUT_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(800),
+                .unwrap_or(2000),
         )
     }
 }

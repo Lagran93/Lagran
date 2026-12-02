@@ -108,6 +108,11 @@ pub struct AgentTokenCache {
     negative: DashMap<String, Negative>,
     /// Sliding one-second counters keyed by client IP (a hashed, truncated form).
     flood: DashMap<u32, FloodWindow>,
+    /// One gate per token currently being resolved. A cold cache under a burst
+    /// used to issue one database query per request and, past the per-IP miss
+    /// budget, reject valid tokens as if they were unknown; concurrent misses
+    /// for the same token now wait for the first caller's result.
+    inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Rejection counter, surfaced for tests and operators.
     suppressed: AtomicU32,
 }
@@ -118,6 +123,7 @@ impl AgentTokenCache {
             local: DashMap::new(),
             negative: DashMap::new(),
             flood: DashMap::new(),
+            inflight: DashMap::new(),
             suppressed: AtomicU32::new(0),
         }
     }
@@ -136,6 +142,25 @@ impl AgentTokenCache {
         token: &str,
         client_ip: Option<IpAddr>,
     ) -> sqlx::Result<Option<String>> {
+        self.resolve_with(token, client_ip, redis, || {
+            repository::node_name_for_token(pool, token)
+        })
+        .await
+    }
+
+    /// Inner form with the database lookup injected, so single-flight behaviour
+    /// can be tested without a database.
+    async fn resolve_with<F, Fut>(
+        &self,
+        token: &str,
+        client_ip: Option<IpAddr>,
+        redis: Option<&RedisService>,
+        load: F,
+    ) -> sqlx::Result<Option<String>>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = sqlx::Result<Option<String>>>,
+    {
         let key = token_cache_key(token);
         if let Some(node_name) = self.lookup_local(&key) {
             return Ok(Some(node_name));
@@ -144,10 +169,41 @@ impl AgentTokenCache {
             return Ok(None);
         }
 
+        // Only the first caller for this token queries; the rest wait here and
+        // then read the result it cached. Waiting is bounded by the database
+        // lookup itself (its acquire/statement timeouts).
+        let gate = self.flight(&key);
+        let _guard = gate.lock().await;
+        let result = self
+            .resolve_after_wait(&key, client_ip, redis, load)
+            .await;
+        self.release_flight(&key, &gate);
+        result
+    }
+
+    async fn resolve_after_wait<F, Fut>(
+        &self,
+        key: &str,
+        client_ip: Option<IpAddr>,
+        redis: Option<&RedisService>,
+        load: F,
+    ) -> sqlx::Result<Option<String>>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = sqlx::Result<Option<String>>>,
+    {
+        // Another task may have resolved this token while we waited for the gate.
+        if let Some(node_name) = self.lookup_local(key) {
+            return Ok(Some(node_name));
+        }
+        if self.is_known_miss(key) {
+            return Ok(None);
+        }
+
         if let Some(redis) = redis {
-            if let Some(node_name) = redis.get(&key).await {
+            if let Some(node_name) = redis.get(key).await {
                 if !node_name.is_empty() {
-                    self.insert_local(key, node_name.clone());
+                    self.insert_local(key.to_string(), node_name.clone());
                     return Ok(Some(node_name));
                 }
             }
@@ -161,26 +217,38 @@ impl AgentTokenCache {
             return Ok(None);
         }
 
-        let node_name = repository::node_name_for_token(pool, token).await?;
-        match node_name.as_ref() {
+        match load().await? {
             Some(node_name) => {
-                self.insert_local(key.clone(), node_name.clone());
+                self.insert_local(key.to_string(), node_name.clone());
                 // A stale miss must not shadow a token that now exists.
-                self.negative.remove(&key);
+                self.negative.remove(key);
                 if let Some(redis) = redis {
-                    let _ = redis.set_ex(&key, node_name, AGENT_TOKEN_CACHE_SECS).await;
+                    let _ = redis.set_ex(key, &node_name, AGENT_TOKEN_CACHE_SECS).await;
                 }
+                Ok(Some(node_name))
             }
             None => {
-                self.remember_miss(key.clone());
+                self.remember_miss(key.to_string());
                 if let Some(redis) = redis {
                     // A previous positive entry could otherwise survive a token
                     // change on another replica for the remainder of its TTL.
-                    redis.del(&key).await;
+                    redis.del(key).await;
                 }
+                Ok(None)
             }
         }
-        Ok(node_name)
+    }
+
+    fn flight(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inflight
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn release_flight(&self, key: &str, gate: &Arc<tokio::sync::Mutex<()>>) {
+        self.inflight
+            .remove_if(key, |_, other| Arc::ptr_eq(other, gate));
     }
 
     /// Drop a token from this process and, when configured, from Redis.
@@ -561,4 +629,74 @@ mod tests {
             cache.flood.len()
         );
     }
+
+    #[tokio::test]
+    async fn a_cold_token_is_looked_up_once_per_burst() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = Arc::new(AgentTokenCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            handles.push(tokio::spawn(async move {
+                cache
+                    .resolve_with("burst-token", None, None, || {
+                        let calls = calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            Ok(Some("node-burst".to_string()))
+                        }
+                    })
+                    .await
+            }));
+        }
+        for handle in handles {
+            assert_eq!(
+                handle.await.expect("task").expect("resolve").as_deref(),
+                Some("node-burst")
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent misses for one token must share a single lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cold_unknown_token_is_looked_up_once_per_burst() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = Arc::new(AgentTokenCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            handles.push(tokio::spawn(async move {
+                cache
+                    .resolve_with("unknown-burst", None, None, || {
+                        let calls = calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            Ok(None)
+                        }
+                    })
+                    .await
+            }));
+        }
+        for handle in handles {
+            assert!(handle.await.expect("task").expect("resolve").is_none());
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a burst of one unknown token must not query once per request"
+        );
+    }
+
 }
