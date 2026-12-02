@@ -15,8 +15,8 @@
 //! registry additionally makes each nonce single-use; cross-node replay would
 //! require a shared store.
 
-use crate::server::state::AppState;
 use crate::server::host_util::{self, TlsSni};
+use crate::server::state::AppState;
 use axum::{
     body::Body,
     extract::{Query, State},
@@ -451,7 +451,7 @@ h1{{font-size:18px;margin:0 0 8px}}p{{color:#4e5969;font-size:14px;line-height:1
     response
 }
 
-const PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
+const PAGE_TEMPLATE: &str = r##"<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
@@ -487,6 +487,43 @@ const PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
   .slide-label { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
     pointer-events: none; font-size: 13px; color: #4e5969; letter-spacing: .01em; }
   .slide-label b { margin-left: 5px; color: #1677ff; font-size: 16px; line-height: 1; }
+
+  /* ---- 引导滑动动画 ---- */
+  .slide-hint { position: absolute; top: 50%; left: 0; z-index: 2;
+    width: 38px; height: 38px; margin-top: -19px; border-radius: 50%;
+    pointer-events: none; opacity: 0;
+    background: radial-gradient(circle at 50% 50%,
+      rgba(22,119,255,.95) 0%, rgba(22,119,255,.55) 45%, rgba(22,119,255,0) 72%);
+    animation: hint-slide 2.4s cubic-bezier(.4,0,.2,1) infinite; }
+  /* SVG 箭头：以元素自身为基准精确居中 */
+  .slide-hint svg { position: absolute; top: 50%; left: 50%;
+    width: 18px; height: 18px; display: block;
+    transform: translate(-50%, -50%); }
+  @keyframes hint-slide {
+    0%   { left: 0; opacity: 0; transform: scale(.6); }
+    10%  { opacity: 1; transform: scale(1); }
+    50%  { left: calc(100% - 38px); opacity: 1; transform: scale(1); }
+    62%  { left: calc(100% - 38px); opacity: 0; transform: scale(.85); }
+    100% { left: 0; opacity: 0; transform: scale(.6); }
+  }
+  /* 提示箭头脉冲 */
+  .slide-wrap:not(.engaged) .slide-label b { display: inline-block;
+    animation: arrow-nudge 1.5s ease-in-out infinite; }
+  @keyframes arrow-nudge {
+    0%, 100% { transform: translateX(0); opacity: .7; }
+    50%      { transform: translateX(6px); opacity: 1; }
+  }
+  /* 滑轨光晕呼吸 */
+  .slide-wrap:not(.engaged) .slider { animation: slider-glow 2.4s ease-in-out infinite; }
+  @keyframes slider-glow {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(22,119,255,.20); }
+    50%      { box-shadow: 0 0 0 7px rgba(22,119,255,.07); }
+  }
+  /* 用户开始交互后停止引导 */
+  .slide-wrap.engaged .slide-hint { animation: none; opacity: 0; }
+  .slide-wrap.engaged .slide-label b,
+  .slide-wrap.engaged .slider { animation: none; }
+
   .breath { display: grid; place-items: center; width: 58px; height: 58px; margin: 18px auto 10px;
     border-radius: 50%; position: relative; }
   .breath::before { content: ''; position: absolute; width: 24px; height: 24px; border-radius: 50%;
@@ -500,6 +537,9 @@ const PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
   @media (prefers-reduced-motion: reduce) {
     .breath::before, .breath::after { animation: none; }
     .breath::before { transform: scale(.9); opacity: .9; }
+    .slide-hint { animation: none; opacity: 0; }
+    .slide-wrap:not(.engaged) .slide-label b,
+    .slide-wrap:not(.engaged) .slider { animation: none; }
   }
   .status { font-size: 12px; color: #86909c; }
   .foot { margin-top: 18px; font-size: 12px; color: #86909c; }
@@ -516,6 +556,12 @@ const PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
       <input id="slide" class="slider" type="range" min="0" max="100" step="1" value="0"
         aria-label="滑动开始安全验证" />
       <span class="slide-label" id="slideLabel">滑动开始验证 <b>→</b></span>
+      <span class="slide-hint" aria-hidden="true">
+        <svg viewBox="0 0 24 24">
+          <path d="M4 12h15M13 5l7 7-7 7" fill="none" stroke="#fff"
+                stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
     </div>
     <div class="breath" id="breath" hidden aria-hidden="true"></div>
     <div class="status" id="status" aria-live="polite">尚未开始</div>
@@ -602,13 +648,25 @@ const PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
     slideLabel.innerHTML = pct >= 98 ? '松开开始验证 <b>→</b>' : '滑动开始验证 <b>→</b>';
   }
   setFill();
-  slide.addEventListener('input', setFill);
+
+  /* 用户一开始交互，就收起引导动画 */
+  function stopHint() { slideWrap.classList.add('engaged'); }
+  slide.addEventListener('pointerdown', stopHint, { passive: true });
+  slide.addEventListener('touchstart', stopHint, { passive: true });
+  slide.addEventListener('keydown', stopHint);
+
+  slide.addEventListener('input', function () {
+    setFill();
+    if (Number(slide.value) > 0) stopHint();
+  });
   slide.addEventListener('change', function () {
     if (Number(slide.value) >= 98) {
       start();
     } else {
       slide.value = 0;
       setFill();
+      /* 没滑到位被弹回，重新开始引导 */
+      slideWrap.classList.remove('engaged');
     }
   });
 
@@ -641,7 +699,7 @@ const PAGE_TEMPLATE: &str = r#"<!DOCTYPE html>
 })();
 </script>
 </body>
-</html>"#;
+</html>"##;
 
 #[cfg(test)]
 mod tests {
@@ -832,19 +890,34 @@ mod tests {
         let tag = hmac::sign(&key, message.as_bytes());
         let valid_sig = hex(tag.as_ref());
 
-        assert!(hmac_ok(secret, message, &valid_sig), "correct signature must be accepted");
+        assert!(
+            hmac_ok(secret, message, &valid_sig),
+            "correct signature must be accepted"
+        );
 
         // Flip the last nibble – same length, shares a 63-char prefix.
         let mut tampered = valid_sig.clone();
         let last = tampered.pop().unwrap();
         tampered.push(if last == '0' { '1' } else { '0' });
-        assert!(!hmac_ok(secret, message, &tampered), "tampered signature must be rejected");
+        assert!(
+            !hmac_ok(secret, message, &tampered),
+            "tampered signature must be rejected"
+        );
 
         // Wrong length must also be rejected (would panic an indexing comparison).
-        assert!(!hmac_ok(secret, message, ""), "empty signature must be rejected");
-        assert!(!hmac_ok(secret, message, "00"), "short signature must be rejected");
+        assert!(
+            !hmac_ok(secret, message, ""),
+            "empty signature must be rejected"
+        );
+        assert!(
+            !hmac_ok(secret, message, "00"),
+            "short signature must be rejected"
+        );
         // Old truncated format (32 chars) must also fail – guards against downgrade.
         let old_truncated = hex(&tag.as_ref()[..16]);
-        assert!(!hmac_ok(secret, message, &old_truncated), "truncated old-format signature must be rejected");
+        assert!(
+            !hmac_ok(secret, message, &old_truncated),
+            "truncated old-format signature must be rejected"
+        );
     }
 }
