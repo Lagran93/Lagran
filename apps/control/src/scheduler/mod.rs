@@ -14,13 +14,60 @@ mod embedded_geoip {
 use crate::repository;
 use crate::state::AppState;
 use axum::{extract::State, Json};
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
+
+/// A node reduced to the fields scheduling reads.
+///
+/// The snapshot is rebuilt at most once per `schedule_node_cache_secs`, so
+/// sharing the strings as `Arc<str>` means a request clones only the handful of
+/// values it actually emits instead of every node's name/region/geo fields.
+#[derive(Debug, Clone)]
+pub struct PreparedNode {
+    pub name: Arc<str>,
+    pub public_ip: Arc<str>,
+    pub region: Arc<str>,
+    pub country: Arc<str>,
+    pub province: Arc<str>,
+    pub city: Arc<str>,
+    pub isp: Arc<str>,
+    pub weight: i32,
+    pub cpu_usage: Option<f64>,
+    pub memory_usage: Option<f64>,
+}
+
+impl PreparedNode {
+    /// Only online nodes with a non-empty `public_ip` can be scheduled.
+    fn from_row(row: repository::NodeRow) -> Option<Self> {
+        if row.status != "online" || row.public_ip.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            name: Arc::from(row.name.as_str()),
+            public_ip: Arc::from(row.public_ip.as_str()),
+            region: Arc::from(row.region.as_str()),
+            country: Arc::from(row.country.as_str()),
+            province: Arc::from(row.province.as_str()),
+            city: Arc::from(row.city.as_str()),
+            isp: Arc::from(row.isp.as_str()),
+            weight: row.weight,
+            cpu_usage: row.cpu_usage,
+            memory_usage: row.memory_usage,
+        })
+    }
+}
+
+fn prepare_nodes(rows: Vec<repository::NodeRow>) -> Vec<PreparedNode> {
+    rows.into_iter()
+        .filter_map(PreparedNode::from_row)
+        .collect()
+}
 
 /// Short-lived snapshot of the `edge_nodes` table used by GeoDNS scheduling.
 ///
@@ -30,7 +77,11 @@ use tokio::sync::Mutex as AsyncMutex;
 /// `schedule_ttl`, so a few seconds of staleness is harmless.
 pub struct NodeSnapshotCache {
     ttl: Duration,
-    inner: AsyncMutex<Option<(Instant, Arc<Vec<repository::NodeRow>>)>>,
+    inner: AsyncMutex<Option<(Instant, Arc<Vec<PreparedNode>>)>>,
+    /// Bumped on every reload. Scheduling answers are cached under the current
+    /// generation, so a node change is visible to the next query instead of
+    /// waiting out the result cache TTL.
+    generation: AtomicU64,
 }
 
 impl NodeSnapshotCache {
@@ -38,43 +89,53 @@ impl NodeSnapshotCache {
         Self {
             ttl: Duration::from_secs(ttl_secs),
             inner: AsyncMutex::new(None),
+            generation: AtomicU64::new(0),
         }
     }
 
-    pub async fn snapshot(
-        &self,
-        pool: &sqlx::PgPool,
-    ) -> sqlx::Result<Arc<Vec<repository::NodeRow>>> {
+    pub async fn snapshot(&self, pool: &sqlx::PgPool) -> sqlx::Result<Arc<Vec<PreparedNode>>> {
         self.snapshot_with(|| repository::list_nodes(pool)).await
+    }
+
+    /// Generation of the currently cached node set.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
     }
 
     /// Cache-aware load. Split out from [`Self::snapshot`] so the reuse and
     /// expiry behaviour can be tested without a database.
-    async fn snapshot_with<F, Fut>(&self, load: F) -> sqlx::Result<Arc<Vec<repository::NodeRow>>>
+    async fn snapshot_with<F, Fut>(&self, load: F) -> sqlx::Result<Arc<Vec<PreparedNode>>>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = sqlx::Result<Vec<repository::NodeRow>>>,
     {
         if self.ttl.is_zero() {
-            return Ok(Arc::new(load().await?));
+            let rows = load().await?;
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::new(prepare_nodes(rows)));
         }
         // Holding the lock across the refresh keeps a burst of DNS misses from
         // all issuing the same query; readers wait at most one table read per
         // TTL.
         let mut guard = self.inner.lock().await;
-        if let Some((expires, rows)) = guard.as_ref() {
+        if let Some((expires, nodes)) = guard.as_ref() {
             if *expires > Instant::now() {
-                return Ok(rows.clone());
+                return Ok(nodes.clone());
             }
         }
-        let rows = Arc::new(load().await?);
-        *guard = Some((Instant::now() + self.ttl, rows.clone()));
-        Ok(rows)
+        let rows = load().await?;
+        let nodes = Arc::new(prepare_nodes(rows));
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        *guard = Some((Instant::now() + self.ttl, nodes.clone()));
+        Ok(nodes)
     }
 
     /// Drop the snapshot so the next lookup re-reads the table.
     pub async fn invalidate(&self) {
         *self.inner.lock().await = None;
+        // Also bump here: a result keyed on the old generation must not be
+        // served after an explicit invalidation, even before the reload.
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -567,7 +628,7 @@ pub struct ScheduleRequest {
     pub isp: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NodeRef {
     pub name: String,
     pub public_ip: String,
@@ -591,7 +652,7 @@ pub struct Candidate {
     pub reason: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ScheduleResponse {
     pub domain: String,
     pub ttl: u64,
@@ -678,40 +739,91 @@ fn eq_ignore(a: &str, b: &str) -> bool {
     !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
-fn score_node(node: &repository::NodeRow, geo: &GeoInfo) -> (i32, String) {
+/// Scoring result before the display string is built.
+///
+/// Scores are computed for every node on every request, so the reason text is
+/// deferred to the five candidates that are actually reported.
+#[derive(Debug, Clone, Copy)]
+struct Score {
+    total: i32,
+    weight: i32,
+    same_country: bool,
+    same_province: bool,
+    same_city: bool,
+    same_isp: bool,
+    cpu_penalty: i32,
+    mem_penalty: i32,
+}
+
+impl Score {
+    fn reason(&self) -> String {
+        let mut reasons = vec![format!("weight={}", self.weight)];
+        if self.same_country {
+            reasons.push("same-country".into());
+        }
+        if self.same_province {
+            reasons.push("same-province".into());
+        }
+        if self.same_city {
+            reasons.push("same-city".into());
+        }
+        if self.same_isp {
+            reasons.push("same-isp".into());
+        }
+        if self.cpu_penalty > 0 {
+            reasons.push(format!("cpu-{}", self.cpu_penalty));
+        }
+        if self.mem_penalty > 0 {
+            reasons.push(format!("mem-{}", self.mem_penalty));
+        }
+        reasons.join(" ")
+    }
+}
+
+fn score_node(node: &PreparedNode, geo: &GeoInfo) -> Score {
     let mut score = node.weight.clamp(0, 1000);
-    let mut reasons = vec![format!("weight={}", node.weight)];
+    let mut scored = Score {
+        total: score,
+        weight: node.weight,
+        same_country: false,
+        same_province: false,
+        same_city: false,
+        same_isp: false,
+        cpu_penalty: 0,
+        mem_penalty: 0,
+    };
     if eq_ignore(&node.country, &geo.country) {
         score += 5;
-        reasons.push("same-country".into());
+        scored.same_country = true;
     }
     if eq_ignore(&node.province, &geo.province) {
         score += 80;
-        reasons.push("same-province".into());
+        scored.same_province = true;
     }
     if eq_ignore(&node.city, &geo.city) {
         score += 20;
-        reasons.push("same-city".into());
+        scored.same_city = true;
     }
     if eq_ignore(&node.isp, &geo.isp) {
         score += 40;
-        reasons.push("same-isp".into());
+        scored.same_isp = true;
     }
     if let Some(cpu) = node.cpu_usage {
         let penalty = (cpu.clamp(0.0, 100.0) * 0.3) as i32;
         if penalty > 0 {
             score -= penalty;
-            reasons.push(format!("cpu-{penalty}"));
+            scored.cpu_penalty = penalty;
         }
     }
     if let Some(mem) = node.memory_usage {
         let penalty = (mem.clamp(0.0, 100.0) * 0.2) as i32;
         if penalty > 0 {
             score -= penalty;
-            reasons.push(format!("mem-{penalty}"));
+            scored.mem_penalty = penalty;
         }
     }
-    (score, reasons.join(" "))
+    scored.total = score;
+    scored
 }
 
 /// Pick primary/backup indexes from a score-descending candidate list.
@@ -755,30 +867,19 @@ pub async fn resolve(
     let domain = req.domain.clone().unwrap_or_default();
 
     let nodes = state.nodes.snapshot(&state.pool).await.unwrap_or_default();
-    let mut candidates: Vec<(i32, Candidate)> = nodes
-        .iter()
-        .filter(|n| n.status == "online" && !n.public_ip.trim().is_empty())
-        .map(|n| {
-            let (score, reason) = score_node(n, &client);
-            (
-                score,
-                Candidate {
-                    name: n.name.clone(),
-                    public_ip: n.public_ip.clone(),
-                    region: n.region.clone(),
-                    province: n.province.clone(),
-                    city: n.city.clone(),
-                    isp: n.isp.clone(),
-                    weight: n.weight,
-                    score,
-                    reason,
-                },
-            )
-        })
-        .collect();
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    // Score every node without building display strings; the snapshot already
+    // shares the node fields as `Arc<str>`, and only the reported candidates
+    // need owned strings and a reason.
+    let scored: Vec<Score> = nodes.iter().map(|node| score_node(node, &client)).collect();
+    let mut order: Vec<usize> = (0..nodes.len()).collect();
+    order.sort_by(|&a, &b| {
+        scored[b]
+            .total
+            .cmp(&scored[a].total)
+            .then_with(|| nodes[a].name.cmp(&nodes[b].name))
+    });
+    let scores: Vec<i32> = order.iter().map(|&idx| scored[idx].total).collect();
 
-    let scores: Vec<i32> = candidates.iter().map(|(score, _)| *score).collect();
     // Compute the tie size first: only tied answers should advance the shared
     // ticket. A unique top score keeps the sorted order and does not churn the
     // counter on every DNS miss.
@@ -790,43 +891,60 @@ pub async fn resolve(
     };
     let (primary_idx, backup_idx, _) = rotated_primary_backup(&scores, rotation);
 
-    let to_ref = |c: &Candidate| NodeRef {
-        name: c.name.clone(),
-        public_ip: c.public_ip.clone(),
-        region: c.region.clone(),
-        province: c.province.clone(),
-        city: c.city.clone(),
-        isp: c.isp.clone(),
-        weight: c.weight,
+    let to_ref = |idx: usize| -> NodeRef {
+        let node = &nodes[order[idx]];
+        NodeRef {
+            name: node.name.to_string(),
+            public_ip: node.public_ip.to_string(),
+            region: node.region.to_string(),
+            province: node.province.to_string(),
+            city: node.city.to_string(),
+            isp: node.isp.to_string(),
+            weight: node.weight,
+        }
     };
-    let primary = primary_idx
-        .and_then(|idx| candidates.get(idx))
-        .map(|(_, c)| to_ref(c));
-    let backup = backup_idx
-        .and_then(|idx| candidates.get(idx))
-        .map(|(_, c)| to_ref(c));
-    let note = if candidates.is_empty() {
+    let to_candidate = |idx: usize| -> Candidate {
+        let node = &nodes[order[idx]];
+        let score = &scored[order[idx]];
+        Candidate {
+            name: node.name.to_string(),
+            public_ip: node.public_ip.to_string(),
+            region: node.region.to_string(),
+            province: node.province.to_string(),
+            city: node.city.to_string(),
+            isp: node.isp.to_string(),
+            weight: node.weight,
+            score: score.total,
+            reason: score.reason(),
+        }
+    };
+
+    let primary = primary_idx.map(to_ref);
+    let backup = backup_idx.map(to_ref);
+    let note = if nodes.is_empty() {
         "没有可调度的在线节点（需状态 online 且填写 public_ip）".to_string()
     } else if tied > 1 {
         format!(
             "共 {} 个候选节点，最高分并列 {} 个（按请求轮询）",
-            candidates.len(),
+            nodes.len(),
             tied
         )
     } else {
-        format!("共 {} 个候选节点", candidates.len())
+        format!("共 {} 个候选节点", nodes.len())
     };
-    let mut top: Vec<Candidate> = candidates.iter().take(5).map(|(_, c)| c.clone()).collect();
+    let mut top: Vec<Candidate> = (0..nodes.len().min(5))
+        .map(|idx| to_candidate(idx))
+        .collect();
     // The response is capped at five candidates; keep the rotated primary and
     // backup visible when a large tie group pushes them past that cap.
     for idx in [primary_idx, backup_idx].into_iter().flatten() {
         if idx >= 5 {
-            let candidate = &candidates[idx].1;
+            let extra = to_candidate(idx);
             if !top
                 .iter()
-                .any(|c| c.name == candidate.name && c.public_ip == candidate.public_ip)
+                .any(|c| c.name == extra.name && c.public_ip == extra.public_ip)
             {
-                top.push(candidate.clone());
+                top.push(extra);
             }
         }
     }
@@ -871,14 +989,142 @@ pub async fn resolve(
 /// A DNS agent only consumes `primary` / `backup` / `ttl`; the candidate list
 /// still reports names and scores, but its public IPs are blanked so a node
 /// token cannot be turned into a fleet-inventory API.
+/// How long an identical (generation, domain, subnet/ip) answer is reused.
+pub const SCHEDULE_RESULT_CACHE_SECS: u64 = 2;
+
+/// Short-lived cache of agent scheduling answers.
+///
+/// The DNS already caches (qname, subnet) for `DNS_CACHE_SECS`, but several DNS
+/// replicas and many ECS subnets can ask for the same answer within a second.
+/// Keys include the node-snapshot generation, so a node change is visible on the
+/// next query; the TTL stays short because answers rotate among tied nodes and
+/// reflect node load.
+pub struct ScheduleCache {
+    ttl: Duration,
+    entries: DashMap<String, (Instant, Arc<ScheduleResponse>)>,
+    /// One gate per key currently being computed. A cold burst of identical
+    /// requests (several DNS workers or replicas asking for the same subnet at
+    /// once) runs the scoring once; the rest wait here and read its result.
+    inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// Hard cap so a random-subnet flood cannot grow the cache without bound.
+const SCHEDULE_CACHE_MAX_ENTRIES: usize = 4096;
+
+impl ScheduleCache {
+    pub fn new() -> Self {
+        Self::with_ttl(Duration::from_secs(SCHEDULE_RESULT_CACHE_SECS))
+    }
+
+    fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: DashMap::new(),
+            inflight: DashMap::new(),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<Arc<ScheduleResponse>> {
+        let (age, response) = {
+            let entry = self.entries.get(key)?;
+            (entry.0.elapsed(), entry.1.clone())
+        };
+        (age <= self.ttl).then_some(response)
+    }
+
+    pub fn put(&self, key: String, response: Arc<ScheduleResponse>) {
+        if self.entries.len() >= SCHEDULE_CACHE_MAX_ENTRIES {
+            let ttl = self.ttl;
+            self.entries.retain(|_, (at, _)| at.elapsed() <= ttl);
+            if self.entries.len() >= SCHEDULE_CACHE_MAX_ENTRIES {
+                return;
+            }
+        }
+        self.entries.insert(key, (Instant::now(), response));
+    }
+
+    /// Return the cached answer, or compute it once for every caller waiting on
+    /// the same key.
+    ///
+    /// The fast path never touches the gate; only a cold miss does, and the
+    /// re-check after locking is what lets the waiters use the leader's result
+    /// instead of repeating the work.
+    pub async fn get_or_compute<F, Fut>(&self, key: &str, compute: F) -> Arc<ScheduleResponse>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Arc<ScheduleResponse>>,
+    {
+        if let Some(cached) = self.get(key) {
+            return cached;
+        }
+        let gate = self.flight(key);
+        let _guard = gate.lock().await;
+        let result = match self.get(key) {
+            Some(cached) => cached,
+            None => {
+                let response = compute().await;
+                self.put(key.to_string(), response.clone());
+                response
+            }
+        };
+        self.release_flight(key, &gate);
+        result
+    }
+
+    fn flight(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inflight
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn release_flight(&self, key: &str, gate: &Arc<tokio::sync::Mutex<()>>) {
+        self.inflight
+            .remove_if(key, |_, other| Arc::ptr_eq(other, gate));
+    }
+}
+
+impl Default for ScheduleCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cache key for an agent answer: the node-snapshot generation plus every input
+/// `resolve` reads.
+fn schedule_cache_key(generation: u64, req: &ScheduleRequest) -> String {
+    let mut key = String::with_capacity(96);
+    key.push_str(&generation.to_string());
+    for part in [
+        &req.domain,
+        &req.ip,
+        &req.subnet,
+        &req.country,
+        &req.province,
+        &req.city,
+        &req.isp,
+    ] {
+        key.push('|');
+        key.push_str(part.as_deref().unwrap_or(""));
+    }
+    key
+}
+
 pub async fn resolve_agent(
     State(state): State<AppState>,
     _agent: crate::middleware::agent_auth::ScheduleAuth,
     axum::extract::Query(req): axum::extract::Query<ScheduleRequest>,
 ) -> Json<ScheduleResponse> {
-    let mut response = resolve(&state, req, false).await;
-    hide_candidate_ips(&mut response);
-    Json(response)
+    let key = schedule_cache_key(state.nodes.generation(), &req);
+    let response = state
+        .schedule_cache
+        .get_or_compute(&key, || async {
+            let mut fresh = resolve(&state, req, false).await;
+            hide_candidate_ips(&mut fresh);
+            Arc::new(fresh)
+        })
+        .await;
+    Json((*response).clone())
 }
 
 /// Remove node public IPs from the candidate list of an agent response.
@@ -1228,5 +1474,125 @@ mod tests {
         let scores = [100, 100, 95, 90];
         assert_eq!(rotated_primary_backup(&scores, 0), (Some(0), Some(1), 2));
         assert_eq!(rotated_primary_backup(&scores, 1), (Some(1), Some(0), 2));
+    }
+
+    fn node_row(name: &str, status: &str, public_ip: &str) -> repository::NodeRow {
+        repository::NodeRow {
+            id: uuid::Uuid::new_v4(),
+            name: name.to_string(),
+            region: "cn-east".to_string(),
+            ip: "10.0.0.1".to_string(),
+            status: status.to_string(),
+            last_heartbeat: None,
+            agent_url: String::new(),
+            auth_token: String::new(),
+            cpu_usage: None,
+            memory_usage: None,
+            active_connections: None,
+            version: String::new(),
+            created_at: chrono::Utc::now(),
+            public_ip: public_ip.to_string(),
+            isp: String::new(),
+            country: "CN".to_string(),
+            province: String::new(),
+            city: String::new(),
+            weight: 100,
+            max_bandwidth_mbps: 0,
+        }
+    }
+
+    #[test]
+    fn prepared_nodes_keep_only_schedulable_rows() {
+        let prepared = prepare_nodes(vec![
+            node_row("edge-a", "online", "203.0.113.1"),
+            node_row("edge-b", "offline", "203.0.113.2"),
+            node_row("edge-c", "online", "   "),
+        ]);
+        assert_eq!(
+            prepared.len(),
+            1,
+            "only online rows with a public IP are kept"
+        );
+        assert_eq!(&*prepared[0].name, "edge-a");
+        assert_eq!(&*prepared[0].public_ip, "203.0.113.1");
+    }
+
+    #[tokio::test]
+    async fn node_snapshot_generation_advances_on_reload() {
+        let cache = NodeSnapshotCache::new(60);
+        let load = || async { Ok::<_, sqlx::Error>(Vec::new()) };
+        let before = cache.generation();
+        cache.snapshot_with(load).await.unwrap();
+        let after_load = cache.generation();
+        assert!(after_load > before, "a reload must bump the generation");
+        cache.snapshot_with(load).await.unwrap();
+        assert_eq!(
+            cache.generation(),
+            after_load,
+            "a cache hit must not bump the generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_cache_reuses_within_ttl_and_expires() {
+        let cache = ScheduleCache::with_ttl(Duration::from_millis(40));
+        let response = Arc::new(ScheduleResponse {
+            domain: "cdn.test".into(),
+            ttl: 30,
+            client: GeoInfo::default(),
+            primary: None,
+            backup: None,
+            candidates: Vec::new(),
+            note: String::new(),
+        });
+        cache.put("key".to_string(), response.clone());
+        assert!(cache.get("key").is_some(), "a fresh answer must be reused");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            cache.get("key").is_none(),
+            "an expired answer must not be served"
+        );
+    }
+
+    #[tokio::test]
+    async fn schedule_cache_coalesces_a_cold_burst() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cache = Arc::new(ScheduleCache::with_ttl(Duration::from_secs(5)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..20 {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            handles.push(tokio::spawn(async move {
+                cache
+                    .get_or_compute("cold-key", || {
+                        let calls = calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            Arc::new(ScheduleResponse {
+                                domain: "cdn.test".into(),
+                                ttl: 30,
+                                client: GeoInfo::default(),
+                                primary: None,
+                                backup: None,
+                                candidates: Vec::new(),
+                                note: String::new(),
+                            })
+                        }
+                    })
+                    .await
+            }));
+        }
+        for handle in handles {
+            let response = handle.await.expect("task");
+            assert_eq!(response.domain, "cdn.test");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a cold burst for one key must compute a single answer"
+        );
     }
 }

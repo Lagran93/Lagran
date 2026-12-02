@@ -20,6 +20,9 @@ pub struct AppState {
     /// Monotonic ticket used to rotate among equally-scored nodes.
     /// Per control process: multiple replicas rotate independently.
     pub schedule_rotation: Arc<AtomicU64>,
+    /// Short-lived cache of agent scheduling answers (see
+    /// [`crate::scheduler::ScheduleCache`]).
+    pub schedule_cache: Arc<crate::scheduler::ScheduleCache>,
     /// Trusted reverse-proxy chain used for login/register client IPs.
     pub client_ip_resolver: Arc<ClientIpResolver>,
     /// Cached per-node agent token -> node name mapping.
@@ -56,6 +59,7 @@ impl AppState {
             schedule_ttl,
             nodes,
             schedule_rotation: Arc::new(AtomicU64::new(0)),
+            schedule_cache: Arc::new(crate::scheduler::ScheduleCache::new()),
             client_ip_resolver,
             agent_tokens: Arc::new(crate::middleware::agent_token_cache::AgentTokenCache::new()),
             login_limiter: Arc::new(LoginLimiter::new()),
