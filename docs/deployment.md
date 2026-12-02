@@ -1732,7 +1732,7 @@ curl --cacert /etc/lagran/edge-admin-ca.pem \
   - `trusting private CA for edge agent callbacks ... certs=N`：已加载 N 张证书；
   - `contains no usable PEM certificate`：文件可读但没有可用证书，私有 CA **未** 生效；
   - `cannot read AGENT_TLS_CA_FILE`：路径不存在/无权限，回退为只用 WebPKI 根。
-  也可以用 `lagran-control check-config` 单独检查，它会打印
+  也可以用 `lagran-control check-config` 单独检查（会自动读取 `/etc/lagran/control.env`），它会打印
   `agent_tls_ca_file: <path>: N certificate(s) trusted`。
 - 轮换：只换叶子证书时重启 Edge 即可，控制面 CA 不变；轮换 CA 时需同时更新各节点证书
   与控制面 `AGENT_TLS_CA_FILE`。

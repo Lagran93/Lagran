@@ -1711,6 +1711,8 @@ NUXT_PUBLIC_API_BASE=
 
 三个服务都支持 `version`、`check-config`、`help`，默认无参数启动服务。
 
+`serve` / `check-config` 启动前会先尝试读取 `/etc/lagran/<service>.env`（`control.env`、`edge.env`、`dns.env`；可用 `LAGRAN_CONF_DIR` 指定其他目录）。已存在的环境变量优先，所以 systemd 的 `EnvironmentFile` 行为不变；手动运行 `check-config` 不必先 `source`。以非 root 运行、读不到该文件时会打印一条 warning 并沿用当前环境。
+
 ## Control
 
 ```bash

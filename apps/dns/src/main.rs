@@ -8,7 +8,40 @@ mod wire;
 
 use config::DnsConfig;
 
+/// Load the packaged service env file before anything reads the environment.
+///
+/// systemd passes `EnvironmentFile=/etc/lagran/<service>.env`, but a manual
+/// `check-config` starts with an empty environment and used to report built-in
+/// defaults. `LAGRAN_CONF_DIR` supports non-standard installs; dotenvy never
+/// overrides variables that are already set, so the service run is unaffected.
+fn load_env_files(service: &str) {
+    let mut candidates = Vec::new();
+    if let Ok(dir) = std::env::var("LAGRAN_CONF_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            candidates.push(std::path::Path::new(dir).join(format!("{service}.env")));
+        }
+    }
+    candidates.push(std::path::PathBuf::from(format!(
+        "/etc/lagran/{service}.env"
+    )));
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        match dotenvy::from_path(&path) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("warning: cannot read {}: {error}", path.display());
+            }
+        }
+    }
+}
+
 fn main() {
+    // systemd passes EnvironmentFile=/etc/lagran/dns.env; a manual
+    // `lagran-dns check-config` starts empty, so load it here as well.
+    load_env_files("dns");
     let _ = dotenvy::dotenv();
     match handle_cli() {
         Ok(true) => return,

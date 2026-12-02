@@ -21,6 +21,36 @@ fn is_http_url(value: &str) -> bool {
         && !value.chars().any(char::is_whitespace)
 }
 
+/// Load the packaged service env file before anything reads the environment.
+///
+/// systemd passes `EnvironmentFile=/etc/lagran/<service>.env`, but a manual
+/// `check-config` starts with an empty environment and used to report built-in
+/// defaults. `LAGRAN_CONF_DIR` supports non-standard installs; dotenvy never
+/// overrides variables that are already set, so the service run is unaffected.
+fn load_env_files(service: &str) {
+    let mut candidates = Vec::new();
+    if let Ok(dir) = std::env::var("LAGRAN_CONF_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            candidates.push(std::path::Path::new(dir).join(format!("{service}.env")));
+        }
+    }
+    candidates.push(std::path::PathBuf::from(format!(
+        "/etc/lagran/{service}.env"
+    )));
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        match dotenvy::from_path(&path) {
+            Ok(()) => return,
+            Err(error) => {
+                eprintln!("warning: cannot read {}: {error}", path.display());
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // rustls may be built with multiple provider features (ring + aws-lc-rs),
@@ -28,7 +58,13 @@ async fn main() -> anyhow::Result<()> {
     // before any TLS client (ACME / hyper-rustls) is constructed.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // Load .env BEFORE EnvFilter reads RUST_LOG
+    // Load the packaged env file BEFORE EnvFilter reads RUST_LOG. systemd
+    // passes EnvironmentFile=/etc/lagran/control.env, but a manual
+    // `lagran-control check-config` starts with an empty environment and used
+    // to report built-in defaults.
+    load_env_files("control");
+    // A local .env keeps working for development; dotenvy never overrides
+    // variables that are already set.
     let _ = dotenvy::dotenv();
 
     if handle_cli().await? {
