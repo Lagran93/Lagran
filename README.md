@@ -99,7 +99,7 @@ curl -fsSL -o /tmp/lagran-control.rpm \
 - 命令通过 GitHub API 解析 `latest` release 的下载地址；预发布版本如果没标记为 latest，需要到发布页手动下载。
 - 已经手动下载好安装包时，直接 `sudo apt install ./lagran-control.deb` 或 `sudo dnf install ./lagran-control.rpm` 即可。
 
-安装结束时终端会显示控制台 URL、管理员用户名 `admin@lagrancdn.com` 和随机密码。请立即保存密码；安装器不会再次显示。Control 默认监听 `0.0.0.0:8080`，访问 `http://<服务器IP>:8080`；外部防火墙需允许该端口。PostgreSQL 和 Redis 仅使用本机服务。升级保留已有配置和管理员凭据；卸载保留配置和数据。
+安装结束时终端会显示控制台 URL、管理员用户名 `admin@lagrancdn.com` 和随机密码。请立即保存密码；安装器不会再次显示。Control 默认监听 `0.0.0.0:8080`，控制台（前端已内嵌）与 API 都从这个端口访问：`http://<服务器IP>:8080`；外部防火墙需允许该端口。PostgreSQL 和 Redis 仅使用本机服务。升级保留已有配置和管理员凭据；卸载保留配置和数据。
 
 DEB/RPM 将 control 和更新助手安装到 `/usr/bin`，systemd 配置位于发行版标准 unit 目录。
 
@@ -184,7 +184,7 @@ curl -fsSL https://raw.githubusercontent.com/Lagran93/Lagran/main/install.sh \
 curl -fsSL https://raw.githubusercontent.com/Lagran93/Lagran/main/install.sh \
   | sudo env LAGRAN_REPO=Lagran93/Lagran bash -s -- dns
 
-# 前端静态文件（可选生成 Caddyfile 示例）
+# 前端静态文件（可选；控制台已内嵌进 control，仅旧版/外置托管需要）
 curl -fsSL https://raw.githubusercontent.com/Lagran93/Lagran/main/install.sh \
   | sudo env LAGRAN_REPO=Lagran93/Lagran bash -s -- frontend --with-caddy
 ```
@@ -193,7 +193,7 @@ curl -fsSL https://raw.githubusercontent.com/Lagran93/Lagran/main/install.sh \
 
 ```text
 /usr/bin              二进制（control / edge / dns 与更新助手）
-/opt/lagran/web       前端静态文件
+/opt/lagran/web       前端静态文件（可选；控制台已内嵌进 lagran-control）
 /etc/lagran           control.env / edge.env / dns.env
 /var/lib/lagran       缓存、证书、运行数据
 ```

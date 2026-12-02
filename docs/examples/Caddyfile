@@ -1,0 +1,44 @@
+# Lagran CDN 控制台入口（Caddy）
+#
+# control 二进制已内嵌控制台前端：/、/_nuxt/*、/domains 等 SPA 路由和 /api/*
+# 都由 lagran-control 自己返回。因此这里只做反向代理，不要配置
+# root / file_server / try_files —— 那会绕过内嵌前端，导致 404 或旧静态文件。
+#
+# 用法：
+#   sudo cp docs/examples/Caddyfile /etc/caddy/Caddyfile
+#   sudo sed -i 's/console\.example\.com/你的控制台域名/' /etc/caddy/Caddyfile
+#   sudo caddy validate --config /etc/caddy/Caddyfile
+#   sudo systemctl reload caddy
+#
+# 前提：控制面监听 127.0.0.1:8080（CONTROL_BIND=127.0.0.1:8080）。
+
+{
+    email admin@lagran.dev
+}
+
+console.example.com {
+    encode zstd gzip
+
+    # 全部请求（内嵌前端 + API）转发给控制面。
+    reverse_proxy 127.0.0.1:8080 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
+        # Caddy 会自动补 X-Forwarded-For / X-Forwarded-Proto。
+        # 控制面默认信任 127.0.0.1/::1；代理不在本机时，把来源网段加入
+        # /etc/lagran/control.env 的 TRUSTED_PROXIES。
+    }
+
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options SAMEORIGIN
+        Referrer-Policy strict-origin-when-cross-origin
+        -Server
+    }
+
+    log {
+        output file /var/log/caddy/console-access.log {
+            roll_size 50MiB
+            roll_keep 5
+        }
+    }
+}

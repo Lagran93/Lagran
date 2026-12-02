@@ -45,8 +45,7 @@
 ```text
 浏览器 / 访客
     │
-    ├── console.example.com ── Caddy/Nginx ── /opt/lagran/web（Nuxt 静态站）
-    │                                      └── /api/* → lagran-control:8080
+    ├── console.example.com ── Caddy/Nginx ── lagran-control:8080（内嵌 Nuxt 控制台 + /api/*）
     │
     └── cdn.example.com ── lagran-edge:80/443 ── 源站
                               │
@@ -61,7 +60,7 @@ lagran-dns:53（权威 DNS）── /api/v1/schedule → lagran-control
 | Control Plane | `lagran-control` | 登录、用户/项目、域名、缓存规则、证书、节点、刷新、预热、统计、告警、审计、配置发布 |
 | Edge Plane | `lagran-edge` | Pingora HTTP/HTTPS/HTTP2、TLS、反向代理、缓存、WAF、CC、限流、访问日志 |
 | DNS | `lagran-dns` | 权威 DNS、ECS/GeoDNS、调度缓存、降级 |
-| Console | Nuxt 静态文件 | 管理控制台 |
+| Console | 内嵌在 `lagran-control` 里的 Nuxt 静态文件 | 管理控制台 |
 | Shared cache | `crates/lagran-cache` | 内存/磁盘缓存抽象 |
 
 ### 1.2 默认端口
@@ -83,7 +82,7 @@ lagran-dns:53（权威 DNS）── /api/v1/schedule → lagran-control
 | 路径 | 内容 |
 |---|---|
 | `/usr/bin` | `lagran-control`、`lagran-edge`、`lagran-dns`、更新助手（脚本与 deb/rpm 默认） |
-| `/opt/lagran/web` | 前端静态文件 |
+| `/opt/lagran/web` | 前端静态文件（可选；控制台已内嵌进 control） |
 | `/etc/lagran` | `control.env`、`edge.env`、`dns.env` |
 | `/var/lib/lagran` | 工作目录、证书、普通缓存、大对象缓存 |
 | `/var/lib/lagran/certs` | 边缘证书 |
@@ -3288,12 +3287,13 @@ sudo systemctl start lagran-edge
 sudo systemctl start lagran-dns
 ```
 
-前端：
+控制台前端（内嵌在 control 二进制里，更新它等于重建 control）：
 
 ```bash
 cd apps/frontend && npm run generate
-sudo rsync -a --delete .output/public/ /opt/lagran/web/
-sudo systemctl reload caddy
+cd ../control && cargo build --release -p control
+sudo install -m 0755 target/release/lagran-control /usr/bin/lagran-control
+sudo systemctl restart lagran-control
 ```
 
 升级前备份数据库和 `/etc/lagran`。
@@ -3919,12 +3919,14 @@ journalctl -u lagran-dns -n 200 --no-pager
 
 ### 13.11 前端发布
 
+控制台前端内嵌在 `lagran-control` 里：只替换前端文件不会生效，必须重建 control。
+
 ```bash
 cd apps/frontend
 npm run generate
-sudo rsync -a --delete .output/public/ /opt/lagran/web/
-sudo chown -R caddy:caddy /opt/lagran/web
-sudo systemctl reload caddy
+cd ../control && cargo build --release -p control
+sudo install -m 0755 target/release/lagran-control /usr/bin/lagran-control
+sudo systemctl restart lagran-control
 ```
 
 ---

@@ -29,11 +29,12 @@
 ```
                     ┌──────────────────────────────┐
  console.example.com│  Caddy/Nginx :443              │
-                    │  /opt/lagran/web 静态前端      │
+                    │  全部请求 → 127.0.0.1:8080     │
                     └──────────────┬───────────────┘
-                                   │ /api/* 反代
+                                   │ /、/_nuxt/*、/api/*
                     ┌──────────────▼───────────────┐
                     │  lagran-control :8080        │
+                    │  内嵌控制台前端 + API         │
                     │  PostgreSQL :5432            │
                     │  Redis :6379（可选）          │
                     └───────┬─────────────┬─────────┘
@@ -189,16 +190,15 @@ npm ci
 npm run generate
 ```
 
-产物在 `.output/public/`。控制台安装到反向代理静态目录：
+产物在 `.output/public/`。`apps/control/build.rs` 会把它整体嵌入 `lagran-control`
+（`include_bytes!`），所以：
 
-```bash
-sudo mkdir -p /opt/lagran/web
-sudo rsync -a --delete .output/public/ /opt/lagran/web/
-sudo chown -R root:root /opt/lagran/web
-sudo chmod -R a+rX /opt/lagran/web
-```
+- 从源码构建 control 时，必须先完成这一步再 `cargo build`；
+- **不需要**再拷贝到 `/opt/lagran/web`，反向代理也**不要**配置 `root`/`try_files`；
+- 运行中的控制面自己提供 `/`、`/_nuxt/*`、`/domains` 等 SPA 路由，`/api/*` 同样由它处理。
 
-静态文件只需要可读，不依赖 Caddy/Nginx 的运行用户；这样两种反代都能直接使用。
+只有使用旧版二进制、或想用外部 Web 服务器单独托管控制台时，才需要 `/opt/lagran/web`
+（`install.sh frontend` 仍会安装一份，属于可选的兼容方式）。
 
 ---
 
@@ -901,12 +901,12 @@ curl -s http://127.0.0.1:8080/health
 
 ### 4.6 反向代理与控制台
 
-控制台静态文件与 `/api/*` 由同一个域名提供：
+控制台前端已经内嵌在 `lagran-control` 二进制里，反向代理只需要把**全部请求**转给
+控制面，不再需要静态文件目录：
 
 ```text
 浏览器
-  ├── /            → /opt/lagran/web 静态文件（SPA）
-  └── /api/*       → 127.0.0.1:8080（lagran-control）
+  └── console.example.com → Caddy/Nginx → 127.0.0.1:8080（lagran-control，内嵌 SPA + /api/*）
 ```
 
 反向代理二选一即可：**Caddy（推荐，自动 HTTPS）** 或 **Nginx（已有 Nginx 体系时）**。
@@ -917,8 +917,10 @@ curl -s http://127.0.0.1:8080/health
 - `console.example.com` 的 A/AAAA 记录已指向本机；
 - 公网 80/443 可访问（80 用于 ACME/重定向，443 用于控制台）；
 - 控制面只监听 `127.0.0.1:8080`（`CONTROL_BIND=127.0.0.1:8080`）；
-- 前端已构建到 `/opt/lagran/web`（见第 3.3 节）；
+- **不要**再为控制台配置 `root`/`try_files`/`file_server`：前端由控制面返回；
 - 反向代理与控制面同机时，控制面默认信任 `127.0.0.1/::1` 的转发头。
+
+完整示例文件：[docs/examples/Caddyfile](examples/Caddyfile)、[docs/examples/nginx.conf](examples/nginx.conf)。
 
 #### 4.6.1 Caddy（推荐）
 
@@ -960,18 +962,11 @@ sudo systemctl disable --now nginx 2>/dev/null || true
 console.example.com {
     encode zstd gzip
 
-    @api path /api/* /health /ready
-    handle @api {
-        reverse_proxy 127.0.0.1:8080 {
-            header_up Host {host}
-            header_up X-Real-IP {remote_host}
-        }
-    }
-
-    handle {
-        root * /opt/lagran/web
-        try_files {path} /index.html
-        file_server
+    # control 二进制已内嵌前端：/、/_nuxt/*、/domains、/api/* 全部转发，
+    # 不要再写 root / try_files / file_server。
+    reverse_proxy 127.0.0.1:8080 {
+        header_up Host {host}
+        header_up X-Real-IP {remote_host}
     }
 
     header {
@@ -990,21 +985,16 @@ console.example.com {
 }
 ```
 
-Caddyfile 参数说明：
+与仓库里的示例文件 [docs/examples/Caddyfile](examples/Caddyfile) 一致。参数说明：
 
 | 指令/参数 | 详细说明 |
 |---|---|
 | `email` | Caddy 控制台证书的 ACME 账号邮箱；与「证书管理」里的 Let's Encrypt 证书无关。可省略。 |
 | `console.example.com` | 站点地址；Caddy 自动申请/续期 HTTPS 证书。域名必须先解析到本机，80/443 可访问。 |
-| `encode zstd gzip` | 对静态资源做压缩。 |
-| `@api path /api/* /health /ready` | 命名匹配器：API、健康检查与就绪检查。 |
-| `handle @api` | API 请求走反代；`handle` 之间互斥，顺序影响匹配。 |
-| `reverse_proxy 127.0.0.1:8080` | 转发到控制面。 |
+| `encode zstd gzip` | 压缩响应（内嵌静态资源与 API JSON）。 |
+| `reverse_proxy 127.0.0.1:8080` | **全部请求**转发给控制面：前端由二进制内嵌，不再需要静态目录和 SPA 回退。 |
 | `header_up Host {host}` | 保留原始 Host；`CONTROL_PUBLIC_URL` 未设置时安装命令依赖它。 |
 | `header_up X-Real-IP {remote_host}` | 传真实客户端 IP；Caddy 会自动设置 `X-Forwarded-For`/`X-Forwarded-Proto`。控制面默认信任本机回环代理；Caddy 不在本机时需设置 `TRUSTED_PROXIES`。 |
-| `root * /opt/lagran/web` | 前端静态文件根目录。 |
-| `try_files {path} /index.html` | SPA 路由回退；避免刷新 `/domains` 等路径 404。 |
-| `file_server` | 提供静态文件。 |
 | `header` | 安全响应头；`-Server` 移除 Caddy 版本标识。 |
 | `log` | 访问日志与滚动策略。 |
 
@@ -1123,6 +1113,7 @@ sudo chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh
 
 ```nginx
 # /etc/nginx/sites-available/lagran-console
+# 与仓库里的 docs/examples/nginx.conf 一致。
 server {
     listen 80;
     listen [::]:80;
@@ -1154,11 +1145,10 @@ server {
     # add_header Strict-Transport-Security "max-age=31536000" always;
 
     server_tokens off;
-    root /opt/lagran/web;
-    index index.html;
-    client_max_body_size 20m;
+    # 证书 / WAF 规则包上传
+    client_max_body_size 32m;
 
-    # 可选：压缩静态资源与 API JSON
+    # 可选：压缩控制面返回的静态资源与 API JSON
     gzip on;
     gzip_vary on;
     gzip_min_length 1024;
@@ -1170,43 +1160,18 @@ server {
     add_header X-Frame-Options SAMEORIGIN always;
     add_header Referrer-Policy strict-origin-when-cross-origin always;
 
-    # 控制面 API 与健康检查
-    location ^~ /api/ {
+    # control 二进制已内嵌前端：/、/_nuxt/*、SPA 路由与 /api/* 全部转发，
+    # 不要再配置 root / try_files / 静态缓存 location。
+    location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 5s;
         proxy_read_timeout 120s;
         proxy_send_timeout 120s;
-    }
-
-    location = /health {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    location = /ready {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    # SPA 路由回退：刷新 /domains、/waf 等路径不能 404
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-
-    # 静态资源缓存（不带 hash 的入口文件仍走上面的 location /）
-    location ~* \.(?:js|css|png|jpg|jpeg|gif|svg|ico|woff2?)$ {
-        expires 1h;
-        access_log off;
     }
 }
 ```
@@ -1220,7 +1185,7 @@ sudo systemctl reload nginx
 curl -I https://console.example.com/
 curl -s https://console.example.com/health
 curl -s -o /dev/null -w '%{http_code}\n' https://console.example.com/api/v1/auth/login
-# 405（方法不允许）说明请求已经到达控制面，而不是被静态文件吞掉
+# 405（方法不允许）说明请求已经到达控制面，而不是被旧的静态站点配置吞掉
 ```
 
 续期检查：
@@ -1262,15 +1227,18 @@ POST https://console.example.com/api/v1/auth/login
 [POST] "http://localhost:8080/api/v1/auth/login": Failed to fetch
 ```
 
-重新构建：
+重新构建（前端会被嵌入 control 二进制，所以必须重建并替换 control）：
 
 ```bash
 cd apps/frontend
 rm -rf .output
 npm run generate
+cd ../control && cargo build --release -p control
+sudo install -m 0755 target/release/lagran-control /usr/bin/lagran-control
+sudo systemctl restart lagran-control
 ```
 
-上传后浏览器 **Ctrl + Shift + R** 硬刷新。
+浏览器 **Ctrl + Shift + R** 硬刷新。
 
 `NUXT_PUBLIC_API_BASE` 说明：
 
@@ -2125,6 +2093,10 @@ dig @DNS2_IP cdn.edge.lagranedge.com A
 ```bash
 cd /opt/src/lagran
 git pull
+
+# control 内嵌前端：先重建前端，再编译 control（缺 .output/public 时构建会失败）
+cd apps/frontend && npm ci && npm run generate && cd ../..
+
 cargo build --release -p control -p edge -p lagran-dns
 
 sudo systemctl stop lagran-edge
@@ -2140,17 +2112,8 @@ sudo install -m 755 target/release/lagran-dns /opt/lagran/bin/
 sudo systemctl start lagran-dns
 ```
 
-前端：
-
-```bash
-cd apps/frontend
-npm ci
-npm run generate
-sudo rsync -a --delete .output/public/ /opt/lagran/web/
-sudo chown -R root:root /opt/lagran/web
-sudo chmod -R a+rX /opt/lagran/web
-sudo systemctl reload caddy 2>/dev/null || sudo systemctl reload nginx
-```
+控制台前端已嵌入 `lagran-control`：替换二进制即完成前端更新，不需要再 rsync 到
+`/opt/lagran/web`，也不需要 reload Caddy/Nginx。
 
 #### 升级按钮报 `cannot write update request`
 
@@ -2205,7 +2168,7 @@ pg_dump "$DATABASE_URL" > /var/backups/lagran-$(date +%F).sql
 - `/var/lib/lagran/ip2region_v4.xdb`（可选 `ip2region_v6.xdb`）
 - `/var/lib/caddy`（Caddy 自动证书）
 - `/etc/letsencrypt`（Nginx/Certbot 证书与续期配置）
-- `/opt/lagran/web`
+- `/opt/lagran/web`（可选，仅外置托管前端时）
 
 ### 日志
 
@@ -2290,19 +2253,19 @@ sudo tail -n 100 /var/log/letsencrypt/letsencrypt.log
 ```
 
 检查域名解析、80/443、Cloudflare 代理状态；Nginx 还需确认
-`/.well-known/acme-challenge/` 没有被 SPA 的 `try_files` 吞掉。
+`/.well-known/acme-challenge/` 没有被 `location /` 的 301 或反向代理吞掉。
 
 ### 反向代理页面 404
 
 ```bash
-ls -l /opt/lagran/web/index.html
-sudo -u caddy ls /opt/lagran/web      # Caddy
-sudo -u www-data ls /opt/lagran/web   # Nginx
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
 ```
 
-Caddyfile 必须有 `try_files {path} /index.html` + `file_server`；
-Nginx 必须有 `try_files $uri $uri/ /index.html`，并且 API 使用
-`location ^~ /api/`（`^~` 可避免被静态资源正则截走）。
+- `200`：控制面正常，问题在反向代理——确认 `reverse_proxy` / `proxy_pass` 指向
+  `127.0.0.1:8080`，并且**没有**给控制台配置 `root` / `try_files` / `file_server`
+  （前端已内嵌，多一层静态配置反而会 404 或拿到旧文件）。
+- `404`：控制面没起来，或还是旧版二进制（旧版不内嵌前端）；看
+  `journalctl -u lagran-control -n 50 --no-pager`。
 
 ### API 502
 
