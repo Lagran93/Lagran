@@ -17,11 +17,17 @@ fn forbidden() -> (StatusCode, Json<Value>) {
 }
 
 fn internal(message: impl Into<String>) -> (StatusCode, Json<Value>) {
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": message.into()})))
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": message.into()})),
+    )
 }
 
 fn bad_request(message: impl Into<String>) -> (StatusCode, Json<Value>) {
-    (StatusCode::BAD_REQUEST, Json(json!({"error": message.into()})))
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": message.into()})),
+    )
 }
 
 pub(crate) fn update_repo() -> String {
@@ -96,32 +102,32 @@ pub async fn donation() -> Json<DonationResponse> {
         DonationEntry {
             network: "Bitcoin",
             asset: "BTC",
-            address: "bc1qgh9dvqa4d0skn82n7t423jnxy7mh3prgxcxc0z",
+            address: "bc1qzut6tnqyhx3gj25h48u0jhlns5ajycg7eqdhqk",
         },
         DonationEntry {
             network: "Ethereum",
             asset: "ETH / ERC-20 USDT / USDC",
-            address: "0xCFf627A0D499e898b209300cA7192F55f01bAB2F",
+            address: "0xb2d97ec6dc6db2f1f44437cfa2fc8e45bda1c502",
         },
         DonationEntry {
             network: "TRON",
             asset: "TRX / TRC-20 USDT",
-            address: "TFRZmHNyp54fg9BsCXaJH2UVq1B2yUNN8S",
+            address: "TJyn7XVhSdNFrHACyUBryfbzPmEDApR8QU",
         },
         DonationEntry {
             network: "Solana",
             asset: "SOL / SPL USDC",
-            address: "AkpkuUTaReYb4QSgwFfbHZv6CwoesqfGAKPodDxa6x3T",
+            address: "87SN8919WggCV1iyNHCJYsSy8WSbjL4PQAD6sMNtJCx7",
         },
         DonationEntry {
             network: "BNB Smart Chain",
             asset: "BNB / BEP-20 USDT",
-            address: "0xCFf627A0D499e898b209300cA7192F55f01bAB2F",
+            address: "0xb2d97ec6dc6db2f1f44437cfa2fc8e45bda1c502",
         },
         DonationEntry {
             network: "Polygon",
             asset: "POL / polygon USDT",
-            address: "0xCFf627A0D499e898b209300cA7192F55f01bAB2F",
+            address: "0xb2d97ec6dc6db2f1f44437cfa2fc8e45bda1c502",
         },
     ];
     Json(DonationResponse {
@@ -149,7 +155,10 @@ async fn fetch_latest(repo: &str) -> Result<GithubRelease, String> {
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let response = client
         .get(&url)
-        .header("User-Agent", format!("lagran-control/{}", crate::version::VERSION))
+        .header(
+            "User-Agent",
+            format!("lagran-control/{}", crate::version::VERSION),
+        )
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
@@ -301,9 +310,7 @@ pub async fn apply_update(
         validate_tag(&raw).ok_or_else(|| bad_request("invalid release version"))?
     } else {
         let repo = update_repo();
-        let release = fetch_latest(&repo)
-            .await
-            .map_err(internal)?;
+        let release = fetch_latest(&repo).await.map_err(internal)?;
         validate_tag(&release.tag_name).ok_or_else(|| bad_request("invalid latest release tag"))?
     };
     // The lock is held only around the status check and request-file write. It
@@ -398,18 +405,9 @@ pub async fn update_status(
     if let Some(raw) = raw.as_deref() {
         let mut parts = raw.trim().splitn(4, '|');
         state = parts.next().unwrap_or("unknown").to_string();
-        version = parts
-            .next()
-            .filter(|v| !v.is_empty())
-            .map(str::to_string);
-        message = parts
-            .next()
-            .filter(|v| !v.is_empty())
-            .map(str::to_string);
-        updated_at = parts
-            .next()
-            .filter(|v| !v.is_empty())
-            .map(str::to_string);
+        version = parts.next().filter(|v| !v.is_empty()).map(str::to_string);
+        message = parts.next().filter(|v| !v.is_empty()).map(str::to_string);
+        updated_at = parts.next().filter(|v| !v.is_empty()).map(str::to_string);
     }
     Ok(Json(UpdateStatusResponse {
         state,
@@ -420,7 +418,6 @@ pub async fn update_status(
         raw,
     }))
 }
-
 
 #[cfg(test)]
 mod tests {
