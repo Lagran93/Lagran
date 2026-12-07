@@ -260,6 +260,17 @@ CODE=$(curl -s --max-time 20 -o "$LOG_DIR/body" -w '%{http_code}' \
   "http://127.0.0.1:$EDGE_PORT/challenge-me")
 check "stale duplicate clearance cookie does not shadow valid one" "$CODE" "200"
 
+# HTTP/2 allows the cookie header to be split into several `cookie` fields
+# (RFC 9113 8.2.3), and browsers do it once another site's cookies make the
+# header large. The clearance cookie must be found in any field, otherwise the
+# client is re-challenged forever and the valid cookie keeps being deleted.
+CODE=$(curl -s --max-time 20 -o "$LOG_DIR/body" -w '%{http_code}' \
+  -H "Host: $DOMAIN" \
+  -H "Cookie: sid=1" \
+  -H "Cookie: lagran_clearance=$CLEAR_VALUE" \
+  "http://127.0.0.1:$EDGE_PORT/challenge-me")
+check "clearance in a second Cookie header passes the challenge" "$CODE" "200"
+
 CODE=$(request "/challenge-me" -H 'X-Forwarded-For: 198.51.100.2' -H 'Accept: text/html')
 check "a different client is still challenged" "$CODE" "403"
 

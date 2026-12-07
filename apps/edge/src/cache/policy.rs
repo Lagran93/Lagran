@@ -848,17 +848,23 @@ pub fn request_method_cacheable(method: &Method) -> bool {
 /// for cacheable requests. It must not make an otherwise public asset
 /// non-cacheable.
 pub fn has_non_clearance_cookie(headers: &HeaderMap) -> bool {
-    let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    raw.split(';').any(|part| {
-        let name = part
-            .trim()
-            .split_once('=')
-            .map(|(k, _)| k.trim())
-            .unwrap_or("");
-        !name.is_empty() && !name.eq_ignore_ascii_case("lagran_clearance")
-    })
+    // The cookie header may arrive as several `cookie` fields (RFC 9113
+    // §8.2.3). Every field has to be inspected: a session cookie sitting in a
+    // later field must still bypass the shared cache instead of being mistaken
+    // for an edge-internal request.
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .any(|part| {
+            let name = part
+                .trim()
+                .split_once('=')
+                .map(|(k, _)| k.trim())
+                .unwrap_or("");
+            !name.is_empty() && !name.eq_ignore_ascii_case("lagran_clearance")
+        })
 }
 
 /// Requests whose responses must never be served from / stored in the shared
@@ -1937,6 +1943,20 @@ mod tests {
         assert!(
             request_bypasses_cache(&clearance_plus_session, false),
             "a real application cookie must still bypass"
+        );
+
+        // A split cookie header must not hide an application cookie in a later
+        // field: caching a session-bearing request could serve private content
+        // to other clients.
+        let split_session = Request::builder()
+            .uri("http://cdn.test/a.js")
+            .header("cookie", "lagran_clearance=1793089070.908f")
+            .header("cookie", "sid=1")
+            .body(())
+            .unwrap();
+        assert!(
+            request_bypasses_cache(&split_session, false),
+            "an application cookie in a second `cookie` field must still bypass"
         );
 
         let reload = Request::builder()

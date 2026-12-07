@@ -198,39 +198,85 @@ pub fn clearance_value(host: &str, ttl_secs: u64, secret: &str) -> (String, u64)
     )
 }
 
-fn cookie_values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
-    let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
-        return Vec::new();
-    };
-    raw.split(';')
-        .filter_map(|part| {
-            let (k, v) = part.trim().split_once('=')?;
-            (k.trim() == name).then_some(v.trim())
-        })
-        .collect()
+/// Strip leading and trailing ASCII whitespace (RFC 9110 `OWS`).
+fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = bytes {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
-fn clearance_valid(value: &str, host: &str, ttl_secs: u64, secret: &str) -> bool {
-    let parts: Vec<&str> = value.split('.').collect();
-    if parts.len() != 2 {
-        return false;
+/// Every value of cookie `name`, across *all* `Cookie` header fields.
+///
+/// The cookie header is not guaranteed to arrive as a single field: HTTP/2
+/// explicitly allows it to be split into several `cookie` fields (RFC 9113
+/// §8.2.3), and browsers split it once the cookie set is large. Reading only
+/// `headers.get(COOKIE)` therefore silently ignored the clearance cookie
+/// whenever it landed in a later field: the edge kept answering an
+/// already-verified client with a fresh interstitial and deleted the valid
+/// cookie, an endless challenge loop that vanished only when an unrelated
+/// cookie from another site was removed and the header stopped being split.
+///
+/// Values are scanned as bytes so a single sibling cookie with non-ASCII
+/// (`obs-text`) content cannot hide the whole header, which `to_str()` would
+/// reject wholesale.
+fn cookie_values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a [u8]> {
+    let name = name.as_bytes();
+    let mut values = Vec::new();
+    for raw in headers.get_all(header::COOKIE) {
+        for part in raw.as_bytes().split(|byte| *byte == b';') {
+            let part = trim_ascii(part);
+            let Some(equal) = part.iter().position(|byte| *byte == b'=') else {
+                continue;
+            };
+            if trim_ascii(&part[..equal]) == name {
+                values.push(trim_ascii(&part[equal + 1..]));
+            }
+        }
     }
-    let Ok(ts) = parts[0].parse::<u64>() else {
+    values
+}
+
+fn clearance_valid(value: &[u8], host: &str, ttl_secs: u64, secret: &str) -> bool {
+    // `value` is `<unix-seconds>.<hex hmac>`; reject anything else (including a
+    // quoted value, extra separators or trailing junk) before touching HMAC.
+    let Some(dot) = value.iter().position(|byte| *byte == b'.') else {
+        return false;
+    };
+    let (ts_bytes, signature) = value.split_at(dot);
+    let signature = &signature[1..];
+    let Ok(ts) = std::str::from_utf8(ts_bytes) else {
+        return false;
+    };
+    let Ok(ts) = ts.parse::<u64>() else {
+        return false;
+    };
+    let Ok(signature) = std::str::from_utf8(signature) else {
         return false;
     };
     let ttl = ttl_secs.clamp(60, 86_400);
     if now_secs() > ts.saturating_add(ttl) {
         return false;
     }
-    hmac_ok(secret, &format!("clearance|{host}|{ts}"), parts[1])
+    hmac_ok(secret, &format!("clearance|{host}|{ts}"), signature)
 }
 
 pub fn has_clearance(headers: &HeaderMap, host: &str, ttl_secs: u64, secret: &str) -> bool {
     // Browsers may send more than one lagran_clearance cookie (for example an
-    // old Domain-scoped cookie plus a new host-only cookie after an upgrade).
-    // Checking only the first value made the stale cookie permanently shadow
-    // the valid one, producing an endless challenge loop until the user cleared
-    // all cookies manually.
+    // old Domain-scoped cookie plus a new host-only cookie after an upgrade),
+    // and the cookie header itself may be split across fields (see
+    // `cookie_values`). Accept any valid value instead of only the first one.
     cookie_values(headers, CLEARANCE_COOKIE)
         .into_iter()
         .any(|value| clearance_valid(value, host, ttl_secs, secret))
@@ -811,6 +857,71 @@ mod tests {
             .unwrap(),
         );
         assert!(has_clearance(&bad, host, ttl, "secret"));
+    }
+
+    /// HTTP/2 allows one logical cookie header to be split into several
+    /// `cookie` fields (RFC 9113 §8.2.3), and clients/intermediaries do that
+    /// once the cookie set is large. A clearance cookie that arrived in a later
+    /// field used to be invisible, so the edge re-challenged an already
+    /// verified client and deleted the valid cookie: an endless loop that
+    /// disappeared as soon as an unrelated cookie from another site was
+    /// removed and the header stopped being split.
+    #[test]
+    fn clearance_in_a_second_cookie_header_is_accepted() {
+        let host = "cdn.test";
+        let (value, ttl) = clearance_value(host, 300, "secret");
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_static("bnc-uuid=53715b48-fdd0-4398-b7c6-54b89b7f189b"),
+        );
+        headers.append(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{CLEARANCE_COOKIE}={value}")).unwrap(),
+        );
+        assert!(has_clearance(&headers, host, ttl, "secret"));
+        // Splitting the header must not weaken the host or key binding.
+        assert!(!has_clearance(&headers, host, ttl, "other-secret"));
+        assert!(!has_clearance(&headers, "evil.test", ttl, "secret"));
+    }
+
+    /// A sibling cookie carrying raw `obs-text` bytes must not hide the whole
+    /// header. The previous implementation decoded the header with `to_str()`
+    /// and discarded every cookie when one value was not valid UTF-8.
+    #[test]
+    fn clearance_survives_a_non_utf8_sibling_cookie() {
+        let host = "cdn.test";
+        let (value, ttl) = clearance_value(host, 300, "secret");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"legacy=\x80\x81; ");
+        raw.extend_from_slice(format!("{CLEARANCE_COOKIE}={value}").as_bytes());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_bytes(&raw).unwrap());
+        assert!(has_clearance(&headers, host, ttl, "secret"));
+    }
+
+    /// Malformed or tampered values are still rejected.
+    #[test]
+    fn malformed_clearance_values_are_rejected() {
+        let host = "cdn.test";
+        let (value, ttl) = clearance_value(host, 300, "secret");
+        for probe in [
+            format!("\"{value}\""),
+            format!("{value}.junk"),
+            "1.invalid".to_string(),
+            "not-a-cookie".to_string(),
+            String::new(),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("{CLEARANCE_COOKIE}={probe}")).unwrap(),
+            );
+            assert!(
+                !has_clearance(&headers, host, ttl, "secret"),
+                "{probe:?} must not be accepted"
+            );
+        }
     }
 
     #[test]
